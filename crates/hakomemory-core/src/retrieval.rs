@@ -302,7 +302,20 @@ pub fn search(
         }
     }
 
-    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Score conventions differ per mode (#28): Vector scores are engine
+    // distances (lower = nearer, ascending), Hybrid scores are RRF sums
+    // (higher = more relevant, descending). An unconditional descending
+    // sort returned the farthest vector neighbours first and cut the
+    // nearest at k. Fts scores are all 0.0, so order-neutral either way.
+    let ascending = request.mode == RetrievalMode::Vector;
+    candidates.sort_by(|a, b| {
+        let ord = if ascending {
+            a.1.partial_cmp(&b.1)
+        } else {
+            b.1.partial_cmp(&a.1)
+        };
+        ord.unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let budget = request.budget_tokens;
     let mut used_tokens = 0usize;
@@ -400,6 +413,68 @@ mod tests {
         let mut ids: Vec<String> = db.query(query).unwrap().into_iter().map(|(id, _)| id).collect();
         ids.sort();
         assert_eq!(ids, vec!["c".to_string()], "ne: absent field excluded, present-null included");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #28 regression: vector-mode hits are nearest-first (distances
+    /// ascending; the identical-text doc at distance 0 leads, not last),
+    /// while hybrid hits stay RRF-descending.
+    #[test]
+    fn vector_mode_returns_nearest_first() {
+        use crate::store::{ensure_schema, EmbeddingSpec};
+        let dir = std::env::temp_dir().join(format!(
+            "hakomemory-vecsort-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Hako::open(&dir, hakodb::config::HakoConfig::default()).unwrap();
+        let spec = EmbeddingSpec {
+            model_id: "mock".into(),
+            provider: "local".into(),
+            dim: 384,
+            metric: "Cosine".into(),
+        };
+        ensure_schema(&db, &spec).unwrap();
+        let embedder = SharedEmbedder::mock(384);
+        for (id, text) in [("a", "alpha fox"), ("b", "beta dog"), ("c", "gamma bird")] {
+            let mut doc = HakoDoc::default();
+            doc.insert("doc_id", Value::String(format!("doc-{id}")));
+            doc.insert("content", Value::String(text.into()));
+            doc.insert(
+                "emb",
+                Value::Binary(hakodb::index::vector::encode_f32s(&embedder.embed_one(text).unwrap())),
+            );
+            db.put(docs::CHUNKS, id, &doc).unwrap();
+        }
+        let req = RetrievalQuery {
+            query: "alpha fox".into(),
+            mode: RetrievalMode::Vector,
+            filters: vec![],
+            k: 3,
+            rrf_k: 60,
+            budget_tokens: None,
+            collection: None,
+            citations: false,
+            expand_parent: false,
+            graph_via: None,
+            graph_hops: 1,
+        };
+        let res = search(&db, &embedder, &req).unwrap();
+        assert_eq!(res.hits.len(), 3);
+        assert_eq!(res.hits[0].chunk_id, "a", "nearest (distance 0) must be first: {:?}", res.hits.iter().map(|h| h.chunk_id.clone()).collect::<Vec<_>>());
+        let scores: Vec<f64> = res.hits.iter().map(|h| h.score).collect();
+        assert!(scores.windows(2).all(|w| w[0] <= w[1]), "vector scores ascending: {scores:?}");
+
+        let req_h = RetrievalQuery { mode: RetrievalMode::Hybrid, ..req };
+        let res_h = search(&db, &embedder, &req_h).unwrap();
+        let scores_h: Vec<f64> = res_h.hits.iter().map(|h| h.score).collect();
+        assert!(
+            scores_h.windows(2).all(|w| w[0] >= w[1]),
+            "hybrid scores descending: {scores_h:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -39,6 +39,29 @@ All `/v1/*` routes (except `/healthz`) require a bearer token when
   `null` compares as a value. See `docs/MIGRATION.md`.
 - `POST /v1/admin/migrate` — `dry_run`
 
+### Realtime stream (SSE, #31)
+
+`GET /v1/stream?project_id={pid}&collections={csv}` — `text/event-stream`,
+same Bearer auth + project scope as the other `/v1/*` endpoints.
+`collections` is a comma-separated subset of `documents`, `chunks`,
+`mem_episodic`, `mem_semantic`, `mem_procedural`, `symbols`, `edges`
+(unknown or missing → 400). Heartbeat is an SSE comment `: ping` every
+15 s. There is **no snapshot burst**: list first, then subscribe, and
+reconcile via list on reconnect.
+
+Change events are single-line JSON data frames:
+
+```json
+{"kind":"add","collection":"documents","id":"...","doc":{...},"project_id":"..."}
+```
+
+`kind` is `add` (first put since subscribe), `change` (later puts), or
+`remove` (`doc` is `null`). The `emb` vector field is excluded from
+`doc` payloads. Backpressure is bounded: a slow consumer whose queue
+fills receives one `{"kind":"resync"}` frame and the connection
+closes — reconcile via list, then resubscribe. A streaming subscriber
+also pins its project in memory (no LRU eviction while subscribed).
+
 ### Graph
 - `POST /v1/graph/context` (legacy) and `/v1/graph/rank`, `/community`,
   `/components`, `/degrees`, `/path`, `/subgraph`, `/cycle`, `/topo`, `/export`

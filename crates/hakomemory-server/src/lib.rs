@@ -6,6 +6,7 @@ pub use hakomemory_core::{embed, indexer, parser, store, watcher};
 pub mod api;
 pub mod auth;
 pub mod state;
+pub mod stream;
 
 use axum::response::IntoResponse;
 use axum::{Json, Router};
@@ -18,6 +19,7 @@ pub fn router(app_state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", axum::routing::get(api::healthz))
         .route("/v1/projects/open", axum::routing::post(api::projects_open))
+        .route("/v1/stream", axum::routing::get(stream::stream))
         .route("/v1/index/scan", axum::routing::post(api::index_scan))
         .route("/v1/index/remove", axum::routing::post(api::index_remove))
         .route("/v1/index/status", axum::routing::get(api::index_status))

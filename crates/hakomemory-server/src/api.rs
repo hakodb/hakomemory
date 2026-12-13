@@ -30,7 +30,7 @@ fn request_id() -> String {
     format!("{nanos:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: StatusCode,
     code: &str,
     message: impl Into<String>,
@@ -47,11 +47,11 @@ fn error_response(
     )
 }
 
-fn err500(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn err500(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, "E_STORAGE", e.to_string())
 }
 
-fn err400(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn err400(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
     error_response(StatusCode::BAD_REQUEST, "E_INPUT", e.to_string())
 }
 
@@ -64,7 +64,7 @@ fn require_admin(auth: &AuthContext) -> Result<(), (StatusCode, Json<serde_json:
 }
 
 /// Konversi kegagalan otorisasi ke respons API.
-fn auth_err(code: StatusCode) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn auth_err(code: StatusCode) -> (StatusCode, Json<serde_json::Value>) {
     let (code_name, message) = match code {
         StatusCode::UNAUTHORIZED => ("E_AUTH", "unauthorized"),
         StatusCode::FORBIDDEN => ("E_AUTH", "forbidden"),

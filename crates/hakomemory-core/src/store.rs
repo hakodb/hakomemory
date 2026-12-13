@@ -354,6 +354,10 @@ pub fn ensure_schema(db: &Hako, spec: &EmbeddingSpec) -> Result<()> {
     // v0.21.0: deklarasi skema sekali, idempotent (def sama = no-op).
     let metric = spec.metric()?;
     let schema = IndexSchema {
+        // 0.25.6: secondary/composite lanes exist upstream; memory-box
+        // declares neither (FTS + vector + tracked only).
+        secondary: vec![],
+        composite: vec![],
         fts: std::iter::once(("chunks".to_string(), "content".to_string()))
             .chain(MEMORY_COLLECTIONS.iter().map(|c| (c.to_string(), "text".to_string())))
             .collect(),

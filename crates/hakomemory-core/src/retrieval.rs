@@ -366,6 +366,43 @@ mod tests {
         assert_eq!(filters[3].field, "collection");
     }
 
+    /// hakodb 0.25.6 (#503 unified-match): an absent field fails every
+    /// value op, `ne` included; a present null is a value and compares
+    /// normally (null != 1). Pins the generic-query contract deliberately
+    /// (pre-0.25.6, `ne` on an absent field matched).
+    #[test]
+    fn ne_filter_excludes_absent_field_docs() {
+        let dir = std::env::temp_dir().join(format!(
+            "hakomemory-ne-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Hako::open(&dir, hakodb::config::HakoConfig::default()).unwrap();
+        let mk = |id: &str, x: Option<Value>| {
+            let mut doc = HakoDoc::default();
+            if let Some(v) = x {
+                doc.insert("x", v);
+            }
+            db.put("notes", id, &doc).unwrap();
+        };
+        mk("a", Some(Value::Int(1)));
+        mk("b", None);
+        mk("c", Some(Value::Null));
+        let specs = vec![FilterSpec { field: "x".into(), op: "ne".into(), value: serde_json::json!(1) }];
+        let filters = engine_filters(&specs, None);
+        let mut query = Query::new("notes").limit(100);
+        for f in &filters {
+            query = query.where_filter(&f.field, f.op, f.value.clone());
+        }
+        let mut ids: Vec<String> = db.query(query).unwrap().into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["c".to_string()], "ne: absent field excluded, present-null included");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn json_str(value: &str) -> serde_json::Value {
         serde_json::Value::String(value.to_string())
     }

@@ -28,6 +28,20 @@ mixed. To change models:
 3. Re-embed documents/memory with the new model.
 4. Switch clients to the new project.
 
+## Engine upgrade: hakodb 0.23.0 -> 0.25.6
+
+No data migration is required: on-disk project directories (WAL/index/blob
+layout) open unchanged, and `ensure_indexes` declarations are identical
+(the new `IndexSchema.secondary`/`composite` lanes stay empty).
+
+One query-semantics change to be aware of (engine unified-match): a
+document that *lacks* a filtered field now fails every value operator,
+including `ne` — previously `ne` on an absent field matched. A field
+present with `null` still compares as a value (`null != 1` is true).
+This affects generic search filters (`ne`, `gt`, `contains`, ... on
+possibly-absent fields); the pinned regression test is
+`ne_filter_excludes_absent_field_docs` in `retrieval.rs`.
+
 ## Portability
 
 Portable bundle export/import (manifest + embedding spec, with or without

@@ -33,7 +33,10 @@ All `/v1/*` routes (except `/healthz`) require a bearer token when
 - `POST /v1/documents/delete` / `/v1/documents/scan`
 - `POST /v1/documents/search` — `mode` (`vector|fts|hybrid|hybridgraph`),
   `filters`, `k`, `budget_tokens`, `citations`, `expand_parent`, `graph_via`,
-  `graph_hops`
+  `graph_hops`. Filter ops (`eq ne gt gte lt lte match matchPrefix contains
+  startsWith in`) follow engine absent-field semantics: a document lacking
+  the filtered field fails every value op (including `ne`); a present
+  `null` compares as a value. See `docs/MIGRATION.md`.
 - `POST /v1/admin/migrate` — `dry_run`
 
 ### Graph

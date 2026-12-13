@@ -1192,9 +1192,9 @@ dependencies = [
 
 [[package]]
 name = "hakodb"
-version = "0.23.0"
+version = "0.25.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73af7a4fe10c72c81987db65e2b766d7d8c3e4aefb8bd95563fea953c95ae99e"
+checksum = "eedf445960b37c8df90bbc6b6dc4a9ea74b77f4b76c4ed0f42587b5168684f3d"
 dependencies = [
  "bincode",
  "chacha20poly1305",

@@ -1,7 +1,10 @@
 # memory-box — RAG Server untuk OpenCode
 
-> Dokumen kerja. Status: fase 2 inti server berjalan (teruji end-to-end via HTTP).
-> Terakhir diperbarui: 2026-11-16
+> Historical design log (POC and implementation history), retained for
+> decisions and measurements. For current API and operational contracts, use
+> `docs/API.md`, `docs/CONCEPTS.md`, `docs/MIGRATION.md`, `docs/AUTH.md`,
+> `docs/SECURITY.md`, and `DEPLOY.md`. Entries below are not a versioned
+> support matrix.
 
 ## 0. Temuan POC (terverifikasi dari source v0.20.6 + eksekusi)
 

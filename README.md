@@ -74,7 +74,7 @@ Generic graph endpoints: `/v1/graph/rank`, `/community`, `/components`,
 ## Status
 
 - [x] Repo init, MIT license, design log
-- [x] POC: HakoDB v0.21.0 (`hybrid_search_filtered`, `subgraph_json_projected`, `graph_pagerank`)
+- [x] POC: HakoDB (`hybrid_search_filtered`, `subgraph_json_projected`, `graph_pagerank`)
 - [x] Local MiniLM embedder (candle, mean pooling + L2 normalization)
 - [x] Core axum server: multi-project store, `/v1/*`, memory CRUD
 - [x] Generic documents: Markdown frontmatter, header/fixed chunking, `files`

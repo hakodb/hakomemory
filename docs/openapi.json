@@ -17,6 +17,21 @@
         "responses": { "200": { "description": "project id", "content": { "application/json": { "schema": { "type": "object", "properties": { "project_id": { "type": "string" } } } } } }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
+    "/v1/stream": {
+      "get": {
+        "operationId": "streamChanges",
+        "description": "Realtime change stream. No snapshot burst: list first, then subscribe and reconcile on reconnect. Heartbeat is sent as an SSE comment every 15 seconds. Change frames use add/change/remove; a full backpressure queue yields one resync frame before the connection closes. A subscriber pins its project in memory while connected.",
+        "parameters": [
+          { "name": "project_id", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "collections", "in": "query", "required": true, "description": "Comma-separated subset of documents, chunks, mem_episodic, mem_semantic, mem_procedural, symbols, edges. Unknown or missing names are rejected.", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "SSE change stream", "content": { "text/event-stream": { "schema": { "type": "string" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/index/scan": {
       "post": {
         "operationId": "indexScan",

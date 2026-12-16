@@ -1,7 +1,7 @@
 # memory-box
 
 A centralized RAG server for OpenCode: prolonged memory, live context,
-codebase memory, and self-learning skills — built on HakoDB v0.21.0
+codebase memory, and self-learning skills — built on HakoDB v0.26.0
 (vector HNSW + graph, hybrid RRF, GraphRAG primitives) with a local
 multilingual MiniLM embedding (384d, `paraphrase-multilingual-MiniLM-L12-v2`,
 pure Rust via candle). No cloud embedding API, no Node/npm at runtime.

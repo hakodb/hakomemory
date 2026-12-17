@@ -28,19 +28,27 @@ mixed. To change models:
 3. Re-embed documents/memory with the new model.
 4. Switch clients to the new project.
 
-## Engine upgrade: hakodb 0.23.0 -> 0.25.6
+## Engine query semantics
 
-No data migration is required: on-disk project directories (WAL/index/blob
-layout) open unchanged, and `ensure_indexes` declarations are identical
-(the new `IndexSchema.secondary`/`composite` lanes stay empty).
+Adopting the current engine contract does not require a project-data
+migration: existing WAL/index/blob directories open unchanged, and the
+`ensure_indexes` declarations stay identical. Query results can nevertheless
+change, so verify filters when upgrading:
 
-One query-semantics change to be aware of (engine unified-match): a
-document that *lacks* a filtered field now fails every value operator,
-including `ne` — previously `ne` on an absent field matched. A field
-present with `null` still compares as a value (`null != 1` is true).
-This affects generic search filters (`ne`, `gt`, `contains`, ... on
-possibly-absent fields); the pinned regression test is
-`ne_filter_excludes_absent_field_docs` in `retrieval.rs`.
+- A document that *lacks* a filtered field fails every value-comparing
+  operator, including `ne` and `not-in`. A present `null` is a value.
+- Ordering across types uses type weight (`null < bool < number < string <
+  array < object`). Therefore `gt: null` matches every present non-null
+  value, `gte: null` every present value, `lt: null` nothing, and `lte: null`
+  only present nulls. Null `between` bounds follow the same weights.
+- `array-contains-all` requires every operand value to be present in the
+  document array; an empty operand list never matches. `array-all` takes
+  `{"op": "<element-op>", "value": <rhs>}` and requires every element to
+  satisfy that predicate; non-array and empty document arrays never match.
+
+The absent-field regression is pinned by
+`ne_filter_excludes_absent_field_docs` in `retrieval.rs`. These are behavior
+contracts, not a per-release migration checklist.
 
 ## Portability
 

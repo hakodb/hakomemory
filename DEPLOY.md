@@ -7,7 +7,7 @@ murni Rust; plugin OpenCode hanya butuh runtime OpenCode (bukan Node).
 
 - `git`, `curl`, toolchain Rust (rustup stable) + `gcc`/`make` untuk build crate
   native (tree-sitter dll.).compiler here sudah terbukti di CentOS 7.
-- Network keluar ke: GitHub (git hakodb tag `v0.20.8` + crates.io) dan
+- Network keluar ke: GitHub (repository memory-box) dan crates.io, serta
   huggingface.co (unduh model sekali, ~470 MB) **atau** salin cache model dari
   box lama (lihat langkah 4).
 - OpenCode V2 sudah terpasang (untuk plugin). Klien MCP opsional.
@@ -21,8 +21,8 @@ cargo build --release -p hakomemory-server
 # hasil: target/release/hakomemory-server + target/release/hakomemory-mcp
 ```
 
-`Cargo.lock` mengunci hakodb `v0.20.8` — jangan dihapus jika ingin hasil
-identik. Tidak perlu node/npm untuk menjalankan plugin maupun server.
+`Cargo.lock` mengunci dependensi — jangan dihapus jika ingin hasil build
+yang identik. Tidak perlu node/npm untuk menjalankan plugin maupun server.
 
 ## 3. Jalankan server
 

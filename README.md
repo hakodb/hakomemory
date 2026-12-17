@@ -1,13 +1,13 @@
 # memory-box
 
 A centralized RAG server for OpenCode: prolonged memory, live context,
-codebase memory, and self-learning skills — built on HakoDB v0.21.0
+codebase memory, and self-learning skills — built on HakoDB
 (vector HNSW + graph, hybrid RRF, GraphRAG primitives) with a local
 multilingual MiniLM embedding (384d, `paraphrase-multilingual-MiniLM-L12-v2`,
 pure Rust via candle). No cloud embedding API, no Node/npm at runtime.
 
 See [docs/PLAN.md](docs/PLAN.md) for design decisions, architecture, and the
-work log. HakoDB v0.21.0 adoption (issue #217) is tracked in
+work log. The historical engine adoption is tracked in
 [docs/V021_ADOPTION.md](docs/V021_ADOPTION.md). Deployment instructions are in [DEPLOY.md](DEPLOY.md).
 
 ## Layout
@@ -74,7 +74,7 @@ Generic graph endpoints: `/v1/graph/rank`, `/community`, `/components`,
 ## Status
 
 - [x] Repo init, MIT license, design log
-- [x] POC: HakoDB v0.21.0 (`hybrid_search_filtered`, `subgraph_json_projected`, `graph_pagerank`)
+- [x] POC: HakoDB (`hybrid_search_filtered`, `subgraph_json_projected`, `graph_pagerank`)
 - [x] Local MiniLM embedder (candle, mean pooling + L2 normalization)
 - [x] Core axum server: multi-project store, `/v1/*`, memory CRUD
 - [x] Generic documents: Markdown frontmatter, header/fixed chunking, `files`

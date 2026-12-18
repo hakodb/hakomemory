@@ -1,0 +1,30 @@
+name: release
+
+# The tag IS the release here: this repository publishes no crates, and a
+# deployment clones the tag and builds from the lock (DEPLOY.md §2).
+# This workflow gives the tag its page on the Releases tab — the same
+# pattern as hakocluster's release.yml, minus the matrix (there is
+# nothing to build or upload).
+#
+# The ci-quick gate keeps running on main; this workflow only reacts to
+# the tag.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          name: "HakoMemory ${{ github.ref_name }}"

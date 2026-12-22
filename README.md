@@ -15,7 +15,6 @@ work log. The historical engine adoption is tracked in
 ```
 crates/
   hakomemory-core/      library facade: Engine/EngineConfig + engine modules (no server, no env)
-  hakomemory-poc/       Phase-1 POC: HakoDB wave-1 API + local embedder (done)
   hakomemory-embed/     local text embedding: multilingual MiniLM 384d (candle, pure Rust)
   hakomemory-server/    axum server + hakomemory-mcp stdio MCP adapter
   hakomemory-embed-adapter/  internal HTTP -> Cohere/OpenAI/Gemini embedding bridge
@@ -28,6 +27,30 @@ AGENTS.md       repository instructions for any coding agent
 scripts/        token evaluation + distill end-to-end test
 docs/           CONCEPTS, API (+ openapi.json), MIGRATION, SECURITY, AUTH, design log
 ```
+
+## Deployment topologies
+
+Two supported ways to run the stack (decision from #62):
+
+1. **Standalone memory-box (default product path).** `hakomemory-server`
+   owns the project stores; built-in scan/watcher ingestion fills
+   `documents`/`chunks`/graph, and the plugin/MCP adapter reads via
+   `MEMORYBOX_URL`. The bundled search portal reads this topology in its
+   `hm` backend mode.
+2. **Gateway projection (external worker).** An external ingestion worker
+   watches the gateway, projects source documents into embedded `rag_chunks`
+   inside hakobackend (a derived, rebuildable projection — the gateway DB
+   stays the source of truth), embedding through `hakomemory-embed-srv`;
+   search runs on the gateway's native hybrid text endpoints and the portal
+   reads it in its `hb` backend mode. No second database to keep in sync.
+
+`hakomemory-embed-srv` + the embed crates are load-bearing for both
+topologies (the gateway text endpoints embed queries only; write-path
+embedding comes from this repo).
+
+Converging the standalone store onto gateway storage is tracked as a
+separate decision study (#63), not a deprecation: the built-in server
+path remains supported until that study concludes otherwise.
 
 ## Documentation
 

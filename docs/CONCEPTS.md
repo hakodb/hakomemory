@@ -16,6 +16,16 @@ HakoDB directory derived from the canonical path of the indexed root
   via caller-supplied `collection`/`via`. Traversal and analytics use HakoDB's
   Rust API; responses are normalized to `{entities, relations}`.
 
+## Deployment topologies
+
+The modalities above live in the standalone project store by default. An
+alternative supported topology projects documents into the gateway instead:
+an external worker ingests sources into embedded `rag_chunks` inside
+hakobackend (derived, rebuildable projection; gateway DB is source of truth)
+using this repo's embedder service. See README §Deployment topologies;
+converging the standalone store onto gateway storage is tracked separately
+(#63) and is not a deprecation of the built-in server path.
+
 ## Retrieval
 
 `documents/search` composes `vector`, `fts` and `hybrid` modes. Filters are

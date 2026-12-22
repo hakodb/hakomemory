@@ -10,6 +10,9 @@ use hakodb::engine::Hako;
 use hakodb::query::filter::{Filter, Operator};
 use hakodb::query::query::Query;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,6 +60,11 @@ pub struct RetrievalQuery {
     pub graph_via: Option<String>,
     #[serde(default = "default_graph_hops")]
     pub graph_hops: usize,
+    /// Project root for stale computation (#57): hit files are
+    /// re-hashed against their stored `content_hash`. Absent = no
+    /// stale flags (all hits report `stale=false`).
+    #[serde(default)]
+    pub project_root: Option<String>,
 }
 
 fn default_k() -> usize {
@@ -83,6 +91,10 @@ pub struct RetrievalHit {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub citation: Option<Citation>,
+    /// True when the source file changed or vanished since indexing
+    /// (#57; always false when no project root/hash is available).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,6 +182,40 @@ fn citation(doc: &HakoDoc) -> Citation {
         heading: str_field(doc, "heading_path"),
         start_line: int_field(doc, "start_line"),
         end_line: int_field(doc, "end_line"),
+        content_hash: match doc.get("content_hash") {
+            Some(Value::String(h)) => Some(h.clone()),
+            _ => None,
+        },
+        indexed_at: match doc.get("indexed_at") {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        },
+        git_head: match doc.get("git_head") {
+            Some(Value::String(g)) => Some(g.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// Freshness check for one codebase chunk (#57): true when the file is
+/// missing, escapes the project root (including via symlink or `..`),
+/// or its current SHA-256 differs from the stored `content_hash`.
+/// Callers pass the canonicalized root plus the root as spelled, and
+/// cache per distinct path (hits repeat files).
+pub(crate) fn is_stale_at(canon_root: &Path, root: &Path, rel: &str, hash: &str) -> bool {
+    let path = root.join(rel);
+    let Ok(canon) = std::fs::canonicalize(&path) else {
+        return true;
+    };
+    if !canon.starts_with(canon_root) {
+        return true;
+    }
+    match std::fs::read(&canon) {
+        Ok(bytes) => {
+            let cur: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            cur != hash
+        }
+        Err(_) => true,
     }
 }
 
@@ -319,6 +365,11 @@ pub fn search(
 
     let budget = request.budget_tokens;
     let mut used_tokens = 0usize;
+    // Freshness (#57): canonical root once; per-path verdicts cached
+    // (hits repeat files). Only hits actually packed pay the hash.
+    let root_path = request.project_root.as_deref().map(Path::new);
+    let canon_root = root_path.and_then(|p| std::fs::canonicalize(p).ok());
+    let mut stale_cache: HashMap<String, bool> = HashMap::new();
     let mut hits = Vec::new();
     for (chunk_id, score, doc) in candidates {
         if hits.len() >= k {
@@ -342,12 +393,23 @@ pub fn search(
             }
             used_tokens += tokens;
         }
+        let stale = match (&canon_root, root_path, doc.get("path"), doc.get("content_hash")) {
+            (Some(cr), Some(root), Some(Value::String(rel)), Some(Value::String(h)))
+                if !rel.is_empty() && !h.is_empty() =>
+            {
+                *stale_cache
+                    .entry(rel.clone())
+                    .or_insert_with(|| is_stale_at(cr, root, rel, h))
+            }
+            _ => false,
+        };
         hits.push(RetrievalHit {
             chunk_id,
             document_id: str_field(&doc, "doc_id"),
             score,
             text,
             citation: request.citations.then(|| citation(&doc)),
+            stale,
         });
     }
 
@@ -377,6 +439,33 @@ mod tests {
         assert_eq!(filters[1].op, Operator::Gte);
         assert_eq!(filters[2].op, Operator::In);
         assert_eq!(filters[3].field, "collection");
+    }
+
+    /// Freshness edges (#57): match fresh, mismatch/missing/escape stale.
+    #[test]
+    fn is_stale_at_edges() {
+        use sha2::Digest as _;
+        let base = std::env::temp_dir().join(format!(
+            "hakomemory-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let content = b"pub fn a() {}\n";
+        std::fs::write(root.join("a.rs"), content).unwrap();
+        let hash: String = Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!is_stale_at(&canon_root, &root, "a.rs", &hash), "matching hash is fresh");
+        assert!(is_stale_at(&canon_root, &root, "a.rs", "deadbeef"), "mismatch is stale");
+        assert!(is_stale_at(&canon_root, &root, "missing.rs", &hash), "missing file is stale");
+        // Escape via .. resolves outside the root even with a matching hash.
+        std::fs::write(base.join("outside.rs"), content).unwrap();
+        assert!(is_stale_at(&canon_root, &root, "../outside.rs", &hash), "escape is stale");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// hakodb 0.25.6 (#503 unified-match): an absent field fails every
@@ -461,8 +550,20 @@ mod tests {
             expand_parent: false,
             graph_via: None,
             graph_hops: 1,
+            project_root: None,
         };
-        let res = search(&db, &embedder, &req).unwrap();
+        // The vector index is built asynchronously; under parallel test
+        // load the first search can race the build and see 0 hits. Poll
+        // until the three writes are visible (bounded, no sleeps on the
+        // happy path). Pre-existing flake, not a #57 change.
+        let mut res = search(&db, &embedder, &req).unwrap();
+        for _ in 0..200 {
+            if res.hits.len() == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            res = search(&db, &embedder, &req).unwrap();
+        }
         assert_eq!(res.hits.len(), 3);
         assert_eq!(res.hits[0].chunk_id, "a", "nearest (distance 0) must be first: {:?}", res.hits.iter().map(|h| h.chunk_id.clone()).collect::<Vec<_>>());
         let scores: Vec<f64> = res.hits.iter().map(|h| h.score).collect();

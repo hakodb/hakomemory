@@ -63,6 +63,16 @@ pub struct Citation {
     pub heading: String,
     pub start_line: usize,
     pub end_line: usize,
+    /// Freshness fields (#57): SHA-256 of the source file content at
+    /// index time, when the chunk carries them (codebase chunks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// Index time (unix micros) of the chunk, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_at: Option<i64>,
+    /// Git HEAD at index time, when the project root is a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -503,6 +513,18 @@ pub fn get_document(db: &Hako, source_uri: &str) -> Result<Option<DocumentView>>
                 heading: str_field(&chunk, "heading_path"),
                 start_line,
                 end_line,
+                content_hash: match chunk.get("content_hash") {
+                    Some(Value::String(h)) => Some(h.clone()),
+                    _ => None,
+                },
+                indexed_at: match chunk.get("indexed_at") {
+                    Some(Value::Int(n)) => Some(*n),
+                    _ => None,
+                },
+                git_head: match chunk.get("git_head") {
+                    Some(Value::String(g)) => Some(g.clone()),
+                    _ => None,
+                },
             },
         });
     }

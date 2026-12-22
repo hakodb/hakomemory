@@ -1020,6 +1020,11 @@ pub async fn documents_search(
     let engine = state.engine.clone();
     let res = tokio::task::spawn_blocking(move || {
         let project = engine.project_by_id(&pid)?;
+        let mut query = query;
+        if query.project_root.is_none() {
+            // Freshness (#57): stale flags need the project root.
+            query.project_root = crate::store::read_root(project.db()).ok().flatten();
+        }
         retrieval::search(project.db(), &project.embedder_handle(), &query)
     })
     .await

@@ -62,6 +62,49 @@ fn hex(d: &[u8], n: usize) -> String {
     d.iter().take(n).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Full SHA-256 hex of file content (#57 freshness + skip-unchanged).
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes), 32)
+}
+
+/// Manifest doc id for a codebase file in the `files` collection (#57).
+/// Distinct `code_` prefix from the documents tier (`file_…` in docs.rs)
+/// so the two manifests never collide on the same rel.
+fn code_file_id(rel: &str) -> String {
+    format!("code_{}", hex(&Sha256::digest(rel.as_bytes()), 6))
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// Git HEAD of the project root at scan time (#57), best-effort: any
+/// failure (no repo, no git binary) yields None — freshness then relies
+/// on content hashes alone.
+fn git_head(root: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+fn mtime_secs(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn ext_of(rel: &str) -> Option<&str> {
     Path::new(rel).extension().and_then(|e| e.to_str())
 }
@@ -154,6 +197,9 @@ pub struct ScanReport {
     pub removed: usize,
     /// jumlah edge yang direkonsiliasi (rewrite/hapus) pasca-tulis
     pub settled: usize,
+    /// file yang dilewati embedding/tulis chunk karena hash+mtime sama
+    /// dengan manifest (#57)
+    pub skipped: usize,
 }
 
 /// Rel yang masih tersimpan di DB di bawah `prefix` scan tetapi tidak
@@ -325,6 +371,39 @@ pub fn scan(
     }
 
     // ---- pass 1: chunking ----
+    let indexed_at = now_micros();
+    let head = git_head(rel_base);
+    // Manifest (#57): rel -> (hash, mtime) for already-indexed code files.
+    // A hash+mtime match skips embedding/chunk rewrite for that file
+    // (symbols/edges still rebuild below, as before).
+    let manifest: HashMap<String, (String, i64)> = {
+        let q = Query::new("files")
+            .where_filter("kind", Operator::Eq, Value::String("code".into()))
+            .limit(100_000);
+        match db.query(q) {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|(_, d)| {
+                    let path = match d.get("path") {
+                        Some(Value::String(p)) => p.clone(),
+                        _ => return None,
+                    };
+                    let hash = match d.get("hash") {
+                        Some(Value::String(h)) => h.clone(),
+                        _ => return None,
+                    };
+                    let mtime = match d.get("mtime") {
+                        Some(Value::Int(n)) => *n,
+                        _ => 0,
+                    };
+                    Some((path, (hash, mtime)))
+                })
+                .collect(),
+            Err(_) => HashMap::new(),
+        }
+    };
+    let mut manifest_ops: Vec<BatchMutation> = Vec::new();
+    let mut skipped = 0usize;
     let mut file_data: FileChunks = Vec::new();
     let mut chunk_mutations: Vec<(String, HakoDoc, String)> = Vec::new(); // (id, doc, path|text)
     let mut keep: KeepMap = HashMap::new();
@@ -332,19 +411,50 @@ pub fn scan(
     for file in &files {
         let Ok(content) = std::fs::read_to_string(file) else { continue };
         let rel = rel_of(file, rel_base);
+        let file_hash = sha256_hex(content.as_bytes());
+        let mtime = mtime_secs(file);
+        let unchanged = manifest
+            .get(&rel)
+            .is_some_and(|(h, m)| *h == file_hash && *m == mtime);
         let mut chunk_list = Vec::new();
         for (start, text) in chunk_lines(&content) {
             if text.trim().is_empty() {
                 continue;
             }
             let id = id_for(&rel, start);
-            let mut d = HakoDoc::default();
-            d.insert("path", Value::String(rel.clone()));
-            d.insert("content", Value::String(text.clone()));
-            d.insert("start_line", Value::Int(start as i64));
-            chunk_mutations.push((id.clone(), d, format!("{rel} | {text}")));
+            if !unchanged {
+                let mut d = HakoDoc::default();
+                d.insert("path", Value::String(rel.clone()));
+                d.insert("content", Value::String(text.clone()));
+                d.insert("start_line", Value::Int(start as i64));
+                d.insert("content_hash", Value::String(file_hash.clone()));
+                d.insert("indexed_at", Value::Int(indexed_at));
+                if let Some(g) = &head {
+                    d.insert("git_head", Value::String(g.clone()));
+                }
+                chunk_mutations.push((id.clone(), d, format!("{rel} | {text}")));
+            }
             chunk_list.push((start, id.clone()));
             keep_insert(&mut keep, &rel, "chunks", &id);
+        }
+        if unchanged {
+            skipped += 1;
+        } else {
+            let mut mf = HakoDoc::default();
+            mf.insert("path", Value::String(rel.clone()));
+            mf.insert("hash", Value::String(file_hash.clone()));
+            mf.insert("mtime", Value::Int(mtime));
+            mf.insert("indexed_at", Value::Int(indexed_at));
+            if let Some(g) = &head {
+                mf.insert("git_head", Value::String(g.clone()));
+            }
+            mf.insert("kind", Value::String("code".into()));
+            mf.insert("status", Value::String("indexed".into()));
+            manifest_ops.push(BatchMutation::Put {
+                collection: "files".into(),
+                doc_id: code_file_id(&rel),
+                doc: mf,
+            });
         }
         file_data.push((rel, content, chunk_list));
     }
@@ -480,6 +590,7 @@ pub fn scan(
     ops.extend(symbol_ops);
     ops.extend(edge_ops);
     ops.extend(del_ops);
+    ops.extend(manifest_ops);
     if !ops.is_empty() {
         db.write_batch(ops)?;
     }
@@ -504,6 +615,7 @@ pub fn scan(
         edges: n_edges,
         removed: n_removed,
         settled,
+        skipped,
     })
 }
 

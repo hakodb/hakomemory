@@ -10,7 +10,7 @@ license = "MIT"
 # The engine release this workspace is built and tested against — the
 # same one the server runs, so a deployment built from this tag carries
 # the same engine.
-hakodb = { version = "0.26.4" }
+hakodb = { version = "0.26.8" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

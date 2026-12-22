@@ -123,6 +123,12 @@ pub struct RetrievalHit {
     pub path: String,
     pub content: String,
     pub start_line: i64,
+    /// Source-file SHA-256 at index time (#57), when recorded.
+    pub content_hash: Option<String>,
+    /// Index time (unix micros) of the chunk (#57), when recorded.
+    pub indexed_at: Option<i64>,
+    /// True when the source file changed/vanished since indexing (#57).
+    pub stale: bool,
 }
 
 impl ProjectHandle {
@@ -155,16 +161,43 @@ impl ProjectHandle {
             .db
             .hybrid_search("chunks", "content", query, "emb", &vector, k, rrf_k)
             .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(rows
-            .iter()
-            .map(|(id, score, doc)| RetrievalHit {
+        // Freshness (#57): same per-hit-file hash check as documents/search.
+        let root = crate::store::read_root(&self.db)
+            .ok()
+            .flatten()
+            .map(std::path::PathBuf::from);
+        let canon_root = root.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
+        let mut stale_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, score, doc) in &rows {
+            let path = str_field(doc, "path");
+            let content_hash = match doc.get("content_hash") {
+                Some(Value::String(h)) => Some(h.clone()),
+                _ => None,
+            };
+            let stale = match (&canon_root, &root, &content_hash) {
+                (Some(cr), Some(r), Some(h)) if !path.is_empty() && !h.is_empty() => {
+                    *stale_cache
+                        .entry(path.clone())
+                        .or_insert_with(|| crate::retrieval::is_stale_at(cr, r, &path, h))
+                }
+                _ => false,
+            };
+            out.push(RetrievalHit {
                 id: id.clone(),
                 score: *score,
-                path: str_field(doc, "path"),
+                path,
                 content: str_field(doc, "content"),
                 start_line: int_field(doc, "start_line"),
-            })
-            .collect())
+                content_hash,
+                indexed_at: match doc.get("indexed_at") {
+                    Some(Value::Int(n)) => Some(*n),
+                    _ => None,
+                },
+                stale,
+            });
+        }
+        Ok(out)
     }
 }
 

@@ -48,3 +48,46 @@ fn engine_works_without_server_or_env() {
     let attached = engine.project_by_id(project.pid()).unwrap();
     assert_eq!(attached.pid(), project.pid());
 }
+
+/// Freshness (#57): chunks carry content_hash/indexed_at; an unchanged
+/// re-scan skips embedding (report.skipped); editing the source flags
+/// hits stale until the next scan.
+#[test]
+fn freshness_fields_skip_and_stale() {
+    let data_dir = temp_dir();
+    let root = temp_dir();
+    std::fs::write(root.join("lib.rs"), "pub fn probe() -> u32 { 7 }\n").unwrap();
+
+    let embedder = Arc::new(SharedEmbedder::mock(DEFAULT_DIM));
+    let engine = Engine::open(EngineConfig::new(&data_dir, embedder)).unwrap();
+    let project = engine.project(root.to_string_lossy().as_ref()).unwrap();
+
+    let report1 = project.scan(&root).unwrap();
+    assert_eq!(report1.skipped, 0, "first scan indexes everything: {report1:?}");
+    let hits = project.retrieve("probe", 3, 60).unwrap();
+    assert!(!hits.is_empty());
+    let hit = hits.iter().find(|h| h.path == "lib.rs").expect("lib.rs hit");
+    assert!(hit.content_hash.is_some(), "hash stamped: {hit:?}");
+    assert!(hit.indexed_at.is_some_and(|t| t > 0), "indexed_at stamped: {hit:?}");
+    assert!(!hit.stale, "fresh right after scan: {hit:?}");
+
+    // Unchanged re-scan: manifest hit skips the embed/write pass.
+    let report2 = project.scan(&root).unwrap();
+    assert_eq!(report2.skipped, 1, "unchanged file skipped: {report2:?}");
+    let hits = project.retrieve("probe", 3, 60).unwrap();
+    assert!(hits.iter().filter(|h| h.path == "lib.rs").all(|h| !h.stale));
+
+    // Edit without reindex: hits now report stale.
+    std::fs::write(root.join("lib.rs"), "pub fn probe() -> u32 { 9 }\npub fn other() {}\n").unwrap();
+    let hits = project.retrieve("probe", 3, 60).unwrap();
+    assert!(
+        hits.iter().filter(|h| h.path == "lib.rs").all(|h| h.stale),
+        "edited file must flag stale: {hits:?}"
+    );
+
+    // Rescan clears staleness (and re-embeds the changed file).
+    let report3 = project.scan(&root).unwrap();
+    assert_eq!(report3.skipped, 0, "changed file re-embedded: {report3:?}");
+    let hits = project.retrieve("probe", 3, 60).unwrap();
+    assert!(hits.iter().filter(|h| h.path == "lib.rs").all(|h| !h.stale), "fresh after rescan: {hits:?}");
+}

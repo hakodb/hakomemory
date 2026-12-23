@@ -94,7 +94,7 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub store: Arc<ProjectStore>,
     pub embedder: Arc<SharedEmbedder>,
-    pub watches: watcher::WatchRegistry,
+    pub watches: Arc<watcher::WatchRegistry>,
     pub bridges: crate::stream::BridgeRegistry,
     pub auth: Arc<AuthConfig>,
     pub aliases: Mutex<AliasRegistry>,
@@ -204,16 +204,30 @@ impl AppState {
         auth: Arc<AuthConfig>,
         rate: RateLimiter,
     ) -> Arc<Self> {
-        let engine = Arc::new(Engine::from_store(store.clone(), embedder.clone()));
+        let auto_watch = std::env::var("MEMORYBOX_WATCH").as_deref() != Ok("0");
+        let engine = Arc::new(
+            Engine::from_store(store.clone(), embedder.clone()).with_auto_watch(auto_watch),
+        );
+        // #58 boot reconcile: every registered project gets a watcher at
+        // startup — its first act is a full manifest reconcile, so edits
+        // made while the server was down are indexed without a manual scan.
+        let aliases = AliasRegistry::load(data_dir);
+        for (pid, root) in &aliases.by_pid {
+            if !root.is_empty() {
+                engine.ensure_watch_public(pid, Some(root));
+            }
+        }
         Arc::new(Self {
-            engine,
+            engine: engine.clone(),
             store,
             embedder,
-            watches: watcher::WatchRegistry::default(),
+            // #58: one shared registry — Engine spawn/respawn and the
+            // HTTP handler see the same reservations.
+            watches: engine.watches(),
             bridges: crate::stream::BridgeRegistry::new(),
             auth,
             rate,
-            aliases: Mutex::new(AliasRegistry::load(data_dir)),
+            aliases: Mutex::new(aliases),
             revoked: Mutex::new(load_revoked(data_dir)),
             data_dir: data_dir.to_path_buf(),
         })

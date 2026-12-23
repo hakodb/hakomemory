@@ -210,6 +210,14 @@ fn missing_rels(db: &Hako, prefix: &str, present: &KeepMap) -> Result<Vec<String
     for col in ["chunks", "symbols", "edges"] {
         let q = Query::new(col).limit(100_000);
         for (_, doc) in db.query(q).map_err(|e| anyhow::anyhow!("{e}"))? {
+            // #58: only codebase chunks (stamped with content_hash in
+            // #57) participate in codebase reconciliation. Generic
+            // documents also write `path` (= source_uri) into `chunks`
+            // but are NOT codebase files — deleting them here would wipe
+            // the documents tier on every watcher boot reconcile.
+            if !matches!(doc.get("content_hash"), Some(Value::String(_))) {
+                continue;
+            }
             if let Some(Value::String(path)) = doc.get("path") {
                 if !path.is_empty()
                     && path.starts_with(prefix)

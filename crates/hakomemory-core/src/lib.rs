@@ -63,9 +63,15 @@ impl EngineConfig {
 }
 
 /// The engine handle. Clone-free: share it with `Arc` across threads.
+/// Owns the watcher registry so library paths get the same auto-watch
+/// lifecycle as the HTTP server (#58).
 pub struct Engine {
     store: Arc<ProjectStore>,
     embedder: Arc<SharedEmbedder>,
+    watches: Arc<watcher::WatchRegistry>,
+    /// False disables auto-watch for this engine (server env
+    /// `MEMORYBOX_WATCH=0` maps here).
+    auto_watch: bool,
 }
 
 impl Engine {
@@ -78,24 +84,74 @@ impl Engine {
             config.idle_ttl,
             config.spec,
         ));
-        Ok(Self { store, embedder: config.embedder })
+        Ok(Self {
+            store,
+            embedder: config.embedder,
+            watches: Arc::new(watcher::WatchRegistry::default()),
+            auto_watch: true,
+        })
     }
 
     /// Wrap an existing store (used by the HTTP adapter so both paths share
     /// one HakoDB pool and one exclusive lock per project).
     pub fn from_store(store: Arc<ProjectStore>, embedder: Arc<SharedEmbedder>) -> Self {
-        Self { store, embedder }
+        Self {
+            store,
+            embedder,
+            watches: Arc::new(watcher::WatchRegistry::default()),
+            auto_watch: true,
+        }
+    }
+
+    /// Disable auto-watch for library callers that manage watchers themselves.
+    pub fn with_auto_watch(mut self, on: bool) -> Self {
+        self.auto_watch = on;
+        self
+    }
+
+    /// The shared watch registry (also used by the HTTP adapter).
+    pub fn watches(&self) -> Arc<watcher::WatchRegistry> {
+        self.watches.clone()
+    }
+
+    /// Public entry for the HTTP adapter's boot reconcile (#58).
+    pub fn ensure_watch_public(&self, pid: &str, root: Option<&str>) {
+        self.ensure_watch(pid, root);
+    }
+
+    /// Ensure a watcher for `pid` (idempotent via the registry). Boot
+    /// reconcile + error recovery live in the watcher thread (#58).
+    fn ensure_watch(&self, pid: &str, root: Option<&str>) {
+        if !self.auto_watch || !self.watches.ensure(pid) {
+            return;
+        }
+        let Some(root) = root.map(std::path::PathBuf::from).filter(|p| p.is_dir()) else {
+            self.watches.remove(pid);
+            return;
+        };
+        if let Err(e) = watcher::spawn(
+            self.store.clone(),
+            self.embedder.clone(),
+            pid.to_string(),
+            root,
+            self.watches.clone(),
+        ) {
+            tracing::warn!(pid = %pid, "watcher spawn failed: {e}");
+        }
     }
 
     /// Open (or attach to) a project by its canonical filesystem path.
     pub fn project(&self, canonical_path: &str) -> Result<ProjectHandle> {
         let (pid, db) = self.store.open_project(canonical_path)?;
+        self.ensure_watch(&pid, Some(canonical_path));
         Ok(ProjectHandle { pid, db, embedder: self.embedder.clone() })
     }
 
     /// Attach to an already-registered project id (survives restarts).
     pub fn project_by_id(&self, pid: &str) -> Result<ProjectHandle> {
         let db = self.store.get(pid)?;
+        let root = store::read_root(&db).ok().flatten();
+        self.ensure_watch(pid, root.as_deref());
         Ok(ProjectHandle { pid: pid.to_string(), db, embedder: self.embedder.clone() })
     }
 

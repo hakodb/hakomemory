@@ -141,17 +141,10 @@ pub async fn projects_open(
         if !db.await_quiescent(std::time::Duration::from_secs(600)) {
             return Err(anyhow!("recovery index timeout"));
         }
-        // auto-watch (MEMORYBOX_WATCH=0 untuk mematikan)
-        if std::env::var("MEMORYBOX_WATCH").as_deref() != Ok("0") && app.watches.ensure(&pid) {
-            if let Err(e) = crate::watcher::spawn(
-                app.store.clone(),
-                app.embedder.clone(),
-                pid.clone(),
-                std::path::PathBuf::from(&path),
-            ) {
-                tracing::warn!("watcher gagal dimulai: {e}");
-            }
-        }
+        // #58: the Engine owns watcher lifecycle (registry + boot
+        // reconcile + respawn); `MEMORYBOX_WATCH=0` maps to auto_watch
+        // on Engine creation. Equivalent library paths are covered too.
+        let _ = app.engine.project(&path)?;
         Ok::<_, anyhow::Error>(pid)
     })
     .await

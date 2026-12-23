@@ -109,13 +109,19 @@ export default {
     const retrieve = async (query, k) =>
       post(`${server}/v1/retrieve`, { project_id: projectID, query, k }, FETCH_TIMEOUT_MS, token)
 
-    const remember = async (kind, text, metadata) =>
+    const remember = async (kind, text, metadata, extra = {}) =>
       post(
         `${server}/v1/memory/write`,
-        { project_id: projectID, kind, text, metadata, agent_id: agentID, session_id: sessionID },
+        { project_id: projectID, kind, text, metadata, agent_id: agentID, session_id: sessionID, ...extra },
         8000,
         token,
       )
+
+    // #70: resume state. pendingResume holds the compaction checkpoint
+    // text for one-time injection on the next context hook; lastCheckpoint
+    // tracks id+text per task key ("" = session default) for supersede.
+    const pendingResume = new Map()
+    const lastCheckpoint = new Map()
 
     /** Distilasi transkrip → pelajaran prosedural (self-learning skill). */
     const distill = async (tail) => {
@@ -172,6 +178,66 @@ export default {
       }
     }
 
+    /**
+     * Checkpoint distilasi terstruktur (#70): state task untuk resume
+     * pasca-compaction — bukan pelajaran lintas sesi (itu distill()).
+     * Disimpan sebagai episodic + metadata source; sukses → antri untuk
+     * injeksi sekali di context hook berikutnya.
+     */
+    const checkpointDistill = async (tail) => {
+      const raw = String(globalThis.process?.env?.MEMORYBOX_DISTILL_MODEL ?? "").trim()
+      const modelOpt = raw.includes("/") && !raw.startsWith("/")
+        ? (() => {
+            const i = raw.indexOf("/")
+            return { providerID: raw.slice(0, i), id: raw.slice(i + 1) }
+          })()
+        : undefined
+      try {
+        let text
+        if (String(globalThis.process?.env?.MEMORYBOX_DISTILL_MODE ?? "") === "mock") {
+          const lines = tail
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 20 && !l.startsWith("#"))
+            .slice(0, 4)
+            .map((l) => "- " + l.slice(0, 240))
+          if (!lines.length) return { saved: false }
+          text = ["GOAL: (mock compaction checkpoint)", "DECISIONS:", ...lines, "NEXT: lanjutkan dari konteks terakhir"].join("\n").slice(0, 2000)
+        } else {
+          const gen = ctx.experimental?.generate?.text ?? ctx.generate?.text
+          if (!gen) return { saved: false }
+          const g = await gen({
+            ...(modelOpt ? { model: modelOpt } : {}),
+            prompt:
+              "Kamu membuat CHECKPOINT state task dari transkrip sesi coding yang baru saja dikompaksi, agar sesi berikutnya bisa lanjut tanpa mengulang eksplorasi.\n" +
+              "Tulis HANYA dalam format berikut (baris kosong boleh dilewati):\n" +
+              "GOAL: <satu baris tujuan task>\n" +
+              "DECISIONS: <keputusan penting, maks 4 bullet>\n" +
+              "FILES: <file yang disentuh/dibaca penting, path:line bila tahu>\n" +
+              "VERIFIED: <perintah/test yang sudah lolos>\n" +
+              "DEAD_ENDS: <yang sudah dicoba dan gagal — jangan ulangi>\n" +
+              "NEXT: <langkah berikutnya yang konkret, satu saja>\n" +
+              "OPEN: <pertanyaan terbuka>\n" +
+              "Maksimal ~1500 karakter, tanpa basa-basi.\n\nTranskrip:\n" + tail.slice(0, 12000),
+          })
+          text = (g?.text ?? "").trim().slice(0, 2000)
+          if (!text) return { saved: false }
+        }
+        const prev = lastCheckpoint.get("")
+        const res = await remember(
+          "episodic",
+          text,
+          { source: "compaction-checkpoint", ts: Date.now() },
+          prev?.id ? { superseded_by: prev.id } : {},
+        )
+        if (res?.id) lastCheckpoint.set("", { id: res.id, text })
+        pendingResume.set(sessionID, text)
+        return { saved: true, text }
+      } catch {
+        return { saved: false }
+      }
+    }
+
     // ---- hook: prompt → episodic ----
     await ctx.session.hook("prompt", (event) => {
       const text = event.prompt?.text?.trim()
@@ -183,6 +249,17 @@ export default {
     // ---- hook: context → injeksi otomatis ----
     if (autoInject) {
       await ctx.session.hook("context", async (event) => {
+        // #70: resume injection — checkpoint pasca-compaction disuntikkan
+        // tepat sekali, sebelum injeksi codebase normal.
+        if (pendingResume.has(sessionID)) {
+          const ckpt = pendingResume.get(sessionID)
+          pendingResume.delete(sessionID)
+          event.system.push({
+            type: "text",
+            text:
+              `<memory-box-resume>\nCheckpoint task (hasil compaction sesi ini; verifikasi sebelum pakai, jangan ulangi DEAD_ENDS):\n\n${ckpt}\n</memory-box-resume>`,
+          })
+        }
         const query = lastUserText(event.messages)
         if (!query) return
         // konteks codebase + pelajaran prosedural yang tersimpan
@@ -226,16 +303,18 @@ export default {
       })
     }
 
-    // ---- hook: compaction → semantic + distilasi prosedural ----
+    // ---- hook: compaction → checkpoint task + distilasi prosedural ----
+    // #70: artefak resume adalah checkpoint terstruktur (episodic), BUKAN
+    // dump mentah 8 pesan terakhir. Distilasi pelajaran tetap berjalan.
     await ctx.session.hook("compaction", (event) => {
       try {
         const tail = (event.messages ?? [])
-          .slice(-8)
+          .slice(-24)
           .map((m) => extractText(m))
           .filter(Boolean)
           .join("\n")
         if (tail.length > 32) {
-          void remember("semantic", tail.slice(0, 4000), { source: "compaction" })
+          void checkpointDistill(tail)
           void distill(tail)
         }
       } catch {
@@ -288,15 +367,86 @@ export default {
               type: "string",
               description: "episodic | semantic | procedural (default semantic)",
             },
+            task: {
+              type: "string",
+              description: "id task/issue (mis. hakobackend#257) — disimpan sebagai metadata.task_id",
+            },
           },
           required: ["text"],
           additionalProperties: false,
         },
         options: { namespace: "memory", codemode: true },
         execute: async (input) => {
-          const { text, kind } = input
-          const res = await remember(kind ?? "semantic", text)
+          const { text, kind, task } = input
+          const res = await remember(
+            kind ?? "semantic",
+            text,
+            task ? { task_id: task } : undefined,
+          )
           return { content: res ? `tersimpan: ${JSON.stringify(res)}` : "gagal simpan" }
+        },
+      })
+
+      editor.add({
+        name: "checkpoint",
+        description:
+          "Simpan checkpoint state task (#70): goal/keputusan/file terverifikasi/dead-ends/next-step ringkas. Dipakai ulang sesudah compaction lewat resume. Task opsional; checkpoint per task saling supersede.",
+        input: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "isi checkpoint (terstruktur, ringkas)" },
+            task: { type: "string", description: "id task/issue (mis. hakobackend#257)" },
+          },
+          required: ["text"],
+          additionalProperties: false,
+        },
+        options: { namespace: "memory", codemode: true },
+        execute: async (input) => {
+          const taskKey = typeof input.task === "string" ? input.task : ""
+          const prev = lastCheckpoint.get(taskKey)
+          const text = String(input.text ?? "").slice(0, 8000)
+          const res = await remember(
+            "episodic",
+            text,
+            { source: "checkpoint", ts: Date.now(), ...(input.task ? { task_id: input.task } : {}) },
+            prev?.id ? { superseded_by: prev.id } : {},
+          )
+          if (res?.id) lastCheckpoint.set(taskKey, { id: res.id, text: text.slice(0, 2000) })
+          return { content: res ? `tersimpan: ${JSON.stringify(res)}` : "gagal simpan" }
+        },
+      })
+
+      editor.add({
+        name: "resume",
+        description:
+          "Ambil checkpoint task terakhir (#70) untuk melanjutkan kerja setelah compaction/resume sesi. Tanpa argumen = checkpoint sesi terakhir.",
+        input: {
+          type: "object",
+          properties: {
+            task: { type: "string", description: "id task/issue (mis. hakobackend#257)" },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "memory", codemode: true },
+        execute: async (input) => {
+          const taskKey = typeof input?.task === "string" ? input.task : ""
+          const local = lastCheckpoint.get(taskKey)
+          if (local?.text) return { content: local.text }
+          const res = await post(
+            `${server}/v1/memory/search`,
+            {
+              project_id: projectID,
+              kind: "episodic",
+              query: "CHECKPOINT GOAL NEXT DEAD_ENDS",
+              k: 3,
+              agent_id: agentID,
+              session_id: sessionID,
+            },
+            FETCH_TIMEOUT_MS,
+            token,
+          )
+          const hit = res?.hits?.[0]
+          return { content: hit?.text ?? "tidak ada checkpoint" }
         },
       })
 

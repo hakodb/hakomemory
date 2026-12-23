@@ -16,7 +16,9 @@ the cited file before relying on it**.
 |---|---|---|
 | `search` | `{ query, k? }` | Hybrid FTS + vector + RRF over indexed code and memory. Start here. |
 | `graph` | `{ seed, hops? }` | Subgraph around a symbol. `seed` may be a plain symbol name (resolved automatically) or `symbols/<id>`. Use `hops: 1` for direct callers/callees, `2` for surrounding context. |
-| `save` | `{ text, kind? }` | Persist a durable fact/decision. Kinds: `episodic`, `semantic` (default), `procedural`. |
+| `save` | `{ text, kind?, task? }` | Persist a durable fact/decision. Kinds: `episodic`, `semantic` (default), `procedural`. `task` scopes it to an issue/task id. |
+| `checkpoint` | `{ text, task? }` | Save a structured task-state checkpoint (goal/decisions/files/verified/dead-ends/next). Supersedes the previous checkpoint for the same task. |
+| `resume` | `{ task? }` | Fetch the latest checkpoint for a task (or this session) — call FIRST after compaction/resume, before exploring. |
 | `distill` | `{ text }` | Turn session decisions into a reusable procedural lesson (requires a working LLM for `ctx.generate.text`). |
 
 The MCP adapter (if configured) adds `memory.symbols` for exact symbol lookup
@@ -44,6 +46,26 @@ and `memory.forget` for deletion.
 7. **Weak results** → `low_confidence: true` means retrieval has nothing
    solid. Switch strategy (grep/read directly, or broaden the query once)
    instead of paraphrasing the same question repeatedly.
+
+## Task checkpoints (compaction recovery, #70)
+
+Long tasks lose working context at compaction; the plugin auto-saves a
+structured checkpoint then and injects it once on resume. Make that work
+for you instead of re-exploring:
+
+1. **Start of a task** → `checkpoint` with a skeleton:
+   `GOAL: …` / `NEXT: …` (plus `task` = the issue ref, e.g. `hakobackend#257`).
+2. **Milestones** (decision made, approach verified, before a long/risky
+   operation) → `checkpoint` again with updated `DECISIONS` / `VERIFIED` /
+   `DEAD_ENDS` / `NEXT`. Checkpoints for one task supersede each other —
+   only the latest matters, so keep each self-contained and short
+   (the plugin's compaction distill writes the same shape automatically).
+3. **After compaction / on resume** → `resume` (with the task id) FIRST,
+   then verify cited files (they may be `stale`), then execute
+   `NEXT` — do **not** redo exploration listed under `DEAD_ENDS`.
+4. Checkpoint the *state*, not the code: cite `path:line`, never paste
+   file contents or transcripts. Codebase facts live in the indexed
+   docs tier; task memory holds decisions about them.
 
 ## Caveats
 

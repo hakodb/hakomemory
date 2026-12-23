@@ -35,7 +35,15 @@ and `memory.forget` for deletion.
    `curl -s -X POST http://127.0.0.1:7412/v1/index/scan -H 'content-type: application/json' -d '{"project_id":"<id>","path":"/path/to/code"}'`.
 5. **Durable knowledge** → `save` for facts/decisions; `distill` only for
    reusable lessons that would help future sessions. Do not save transient
-   conversation or secrets.
+   conversation or secrets. Keep saved text distilled (short facts, not
+   transcript dumps — the server rejects very long memory writes).
+6. **Stale hits** → hits may carry `stale: true` (the source file changed
+   since indexing) and citations carry `content_hash`/`indexed_at`.
+   Treat stale hits as hints: re-read the file and re-scan before relying
+   on them; do not loop on the same stale citation.
+7. **Weak results** → `low_confidence: true` means retrieval has nothing
+   solid. Switch strategy (grep/read directly, or broaden the query once)
+   instead of paraphrasing the same question repeatedly.
 
 ## Caveats
 

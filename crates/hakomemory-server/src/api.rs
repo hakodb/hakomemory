@@ -390,6 +390,15 @@ pub struct MemoryWrite {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// #59: expiry (RFC3339) and supersession — optional, default = forever.
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    /// Source file refs `{path, hash}` captured at write time; a changed
+    /// hash marks the memory stale on retrieval (uses #57 hashing).
+    #[serde(default)]
+    pub source_refs: Option<Vec<serde_json::Value>>,
     /// Wait for index/WAL to settle before responding (read-after-write).
     #[serde(default)]
     pub wait_for_index: bool,
@@ -401,6 +410,13 @@ pub async fn memory_write(
     Json(input): Json<MemoryWrite>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     state.authorize_project(&auth, &input.project_id).map_err(auth_err)?;
+    // #61: soft guardrail — memories are distilled facts, not transcript
+    // dumps; the episodic raw log belongs in the documents tier.
+    if input.text.chars().count() > 8_192 {
+        return Err(err400(anyhow!(
+            "memory text exceeds 8192 chars; distill the fact and store raw logs in documents"
+        )));
+    }
     match input.agent_id.as_deref() {
         Some(agent) => auth.require_agent(agent).map_err(auth_err)?,
         None if auth.allowed_agents().is_some() => {
@@ -424,6 +440,9 @@ pub async fn memory_write(
     let sub = auth.sub.clone();
     let agent_id = input.agent_id.clone();
     let session_id = input.session_id.clone();
+    let valid_until = input.valid_until.clone();
+    let superseded_by = input.superseded_by.clone();
+    let source_refs = input.source_refs.clone();
     let wait_for_index = input.wait_for_index;
     let res = tokio::task::spawn_blocking(move || {
         let project = engine.project_by_id(&pid)?;
@@ -461,6 +480,27 @@ pub async fn memory_write(
             d.insert(
                 "metadata",
                 Value::String(serde_json::to_string(&md).unwrap_or_default()),
+            );
+        }
+        // #59: validity metadata. Stored as-is; expiry/ref checks happen
+        // at retrieval so the episodic log stays immutable.
+        if let Some(v) = valid_until {
+            d.insert("valid_until", Value::String(v));
+        }
+        if let Some(v) = superseded_by {
+            d.insert("superseded_by", Value::String(v.clone()));
+            // Mark the predecessor (if any) in its own collection, without
+            // deleting it; direct get by id still works.
+            if let Some(old) = db.get(col, &v)? {
+                let mut old = old;
+                old.insert("superseded_by", Value::String(id.clone()));
+                db.put(col, &v, &old)?;
+            }
+        }
+        if let Some(refs) = source_refs {
+            d.insert(
+                "source_refs",
+                Value::String(serde_json::to_string(&refs).unwrap_or_default()),
             );
         }
         db.put(col, &id, &d)?;
@@ -551,6 +591,34 @@ pub async fn memory_search(
         let project = engine.project_by_id(&pid)?;
         let db = project.db();
         let qv = embedder.embed_one(&query)?;
+        let root_dir = std::path::PathBuf::from(
+            crate::store::read_root(db)?.unwrap_or_default(),
+        );
+        // #59: validity flags. Expired/superseded records stay retrievable
+        // by id (episodic log is immutable) but lose default search rank.
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        // RFC3339 "YYYY-MM-DDTHH:MM:SSZ" -> unix micros (civil-from-days,
+        // Howard Hinnant's algorithm; no new dependency for one field).
+        let parse_rfc3339 = |s: &str| -> Option<i64> {
+            let digits: Vec<i64> = s
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            if digits.len() < 6 { return None; }
+            let (y, mo, d, h, mi, se) =
+                (digits[0], digits[1], digits[2], digits[3], digits[4], digits[5]);
+            let (y, mo) = if mo <= 2 { (y - 1, mo + 12) } else { (y, mo) };
+            let era = if y >= 0 { y } else { y - 399 } / 400;
+            let doe = y - era * 400;
+            let doy = (153 * (mo - 3) + 2) / 5 + d - 1;
+            let doe_days = doe * 365 + doe / 4 - doe / 100 + doy;
+            let days = era * 146_097 + doe_days - 719_468;
+            Some((days * 86_400 + h * 3600 + mi * 60 + se) * 1_000_000)
+        };
         // k per koleksi lalu merge-score, ambil k terbaik
         let mut hits: Vec<serde_json::Value> = Vec::new();
         for (col, kind) in &cols {
@@ -558,12 +626,48 @@ pub async fn memory_search(
                 col.as_str(), "text", &query, "emb", &qv, k, 60, &filters,
             )?;
             for (id, score, doc) in rows {
+                let valid = match doc.get("valid_until") {
+                    Some(Value::String(s)) => parse_rfc3339(s).is_none_or(|exp| exp > now_us),
+                    _ => true,
+                };
+                let superseded = doc.get("superseded_by").is_some();
+                let mut stale_ref = false;
+                if let Some(Value::String(raw)) = doc.get("source_refs") {
+                    if let Ok(refs) = serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+                        for r in refs {
+                            let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let hash = r.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+                            if path.is_empty() || hash.is_empty() {
+                                continue;
+                            }
+                            let abs = root_dir.join(path);
+                            let cur = std::fs::read(&abs)
+                                .ok()
+                                .map(|b| {
+                                    use sha2::{Digest, Sha256};
+                                    Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>()
+                                });
+                            if cur.as_deref() != Some(hash) {
+                                stale_ref = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Default search drops expired/superseded records; an
+                // explicit query for a stale source keeps the record but
+                // flags it so an agent can reconcile tiers (never a hard
+                // delete — episodic memory is an immutable log).
+                if !valid || superseded {
+                    continue;
+                }
                 hits.push(serde_json::json!({
                     "id": id,
                     "kind": kind.as_str(),
                     "score": score,
                     "text": str_field(&doc, "text"),
                     "ts": int_field(&doc, "ts"),
+                    "stale_source": stale_ref,
                 }));
             }
         }

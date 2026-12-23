@@ -420,3 +420,111 @@ async fn memory_validity_expiry_supersede_and_source_hash() {
     .await;
     assert!(!found["hits"].as_array().unwrap().iter().any(|h| h["id"] == mid), "superseded must hide: {found}");
 }
+
+/// #71: task_id is a first-class filter scope. Writes carry it top-level,
+/// search filters by it (engine pushdown), hits echo it, and a
+/// `metadata.task_id` from a pre-#71 client is promoted.
+#[tokio::test]
+async fn memory_task_id_filter_and_metadata_promotion() {
+    let (app, _dir) = test_app();
+    let root = temp_root();
+    let (_, opened) = call(
+        &app,
+        "POST",
+        "/v1/projects/open",
+        json!({ "path": root.to_string_lossy() }),
+    )
+    .await;
+    let pid = opened["project_id"].as_str().unwrap().to_string();
+
+    let write = |text: &'static str, extra: Value| {
+        let pid = pid.clone();
+        let app = app.clone();
+        async move {
+            let mut body = json!({
+                "project_id": pid,
+                "kind": "episodic",
+                "text": text,
+                "wait_for_index": true,
+            });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            call(&app, "POST", "/v1/memory/write", body).await
+        }
+    };
+
+    let (s, a) = write("CHECKPOINT alpha goal work on parser", json!({"task_id": "issue#1"})).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    let (s, b) = write("CHECKPOINT beta goal work on parser", json!({"task_id": "issue#2"})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // Pre-#71 plugin shape: task only inside metadata.
+    let (s, c) = write(
+        "CHECKPOINT legacy goal work on parser",
+        json!({"metadata": {"task_id": "issue#1"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (ida, idb, idc) = (
+        a["id"].as_str().unwrap().to_string(),
+        b["id"].as_str().unwrap().to_string(),
+        c["id"].as_str().unwrap().to_string(),
+    );
+
+    // Filtered to issue#1: explicit + promoted records only, task_id echoed.
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "episodic", "query": "CHECKPOINT goal work on parser", "k": 10, "task_id": "issue#1"}),
+    )
+    .await;
+    let hits = found["hits"].as_array().unwrap();
+    assert!(hits.iter().any(|h| h["id"] == ida), "{found}");
+    assert!(hits.iter().any(|h| h["id"] == idc), "metadata.task_id must promote: {found}");
+    assert!(!hits.iter().any(|h| h["id"] == idb), "other task must not leak: {found}");
+    assert!(hits.iter().all(|h| h["task_id"] == "issue#1"), "hits echo task_id: {found}");
+
+    // Filtered to issue#2: only beta.
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "episodic", "query": "CHECKPOINT goal work on parser", "k": 10, "task_id": "issue#2"}),
+    )
+    .await;
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["id"], idb, "{found}");
+
+    // Unknown task: empty. Kind composes with the task filter.
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "episodic", "query": "CHECKPOINT goal", "k": 10, "task_id": "issue#nope"}),
+    )
+    .await;
+    assert!(found["hits"].as_array().unwrap().is_empty(), "{found}");
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "semantic", "query": "CHECKPOINT goal", "k": 10, "task_id": "issue#1"}),
+    )
+    .await;
+    assert!(found["hits"].as_array().unwrap().is_empty(), "kind must compose: {found}");
+
+    // Unfiltered (back-compat): all three visible, task_id echoed where set.
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "episodic", "query": "CHECKPOINT goal work on parser", "k": 10}),
+    )
+    .await;
+    let hits = found["hits"].as_array().unwrap();
+    for id in [&ida, &idb, &idc] {
+        assert!(hits.iter().any(|h| h["id"] == *id), "{found}");
+    }
+    let beta = hits.iter().find(|h| h["id"] == idb).unwrap();
+    assert_eq!(beta["task_id"], "issue#2", "{found}");
+}

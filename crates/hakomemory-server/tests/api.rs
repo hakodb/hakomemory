@@ -324,3 +324,99 @@ async fn memory_write_can_wait_for_index() {
     assert_eq!(status, StatusCode::OK, "{hits}");
     assert!(!hits["hits"].as_array().unwrap().is_empty());
 }
+/// #59 validity: expired and superseded memories drop out of default
+/// search; changed source_ref hashes flag the record stale instead of
+/// hiding it (episodic log stays immutable).
+#[tokio::test]
+async fn memory_validity_expiry_supersede_and_source_hash() {
+    let (app, _dir) = test_app();
+    let root = temp_root();
+    std::fs::write(root.join("src.rs"), "pub fn v1() {}\n").unwrap();
+    let (_, opened) = call(
+        &app,
+        "POST",
+        "/v1/projects/open",
+        json!({ "path": root.to_string_lossy() }),
+    )
+    .await;
+    let pid = opened["project_id"].as_str().unwrap().to_string();
+
+    // A semantic memory pinned to a source hash.
+    let src_hash = {
+        use sha2::{Digest, Sha256};
+        let b = Sha256::digest(b"pub fn v1() {}\n");
+        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    };
+    let (s, written) = call(
+        &app,
+        "POST",
+        "/v1/memory/write",
+        json!({
+            "project_id": pid,
+            "kind": "semantic",
+            "text": "module uses v1",
+            "source_refs": [{"path": "src.rs", "hash": src_hash}]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{written}");
+    let mid = written["id"].as_str().unwrap().to_string();
+
+    // Fresh ref: search returns it with stale_source=false.
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "semantic", "query": "module uses v1", "k": 5}),
+    )
+    .await;
+    assert!(found["hits"].as_array().unwrap().iter().any(|h| h["id"] == mid && h["stale_source"] == false), "{found}");
+
+    // Change the source; the memory remains but is flagged stale.
+    std::fs::write(root.join("src.rs"), "pub fn v2() {}\n").unwrap();
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "semantic", "query": "module uses v1", "k": 5}),
+    )
+    .await;
+    assert!(found["hits"].as_array().unwrap().iter().any(|h| h["id"] == mid && h["stale_source"] == true), "{found}");
+
+    // Expired memory drops out of default search.
+    let (s, exp) = call(
+        &app,
+        "POST",
+        "/v1/memory/write",
+        json!({"project_id": pid, "kind": "episodic", "text": "expired note", "valid_until": "2020-01-01T00:00:00Z"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{exp}");
+    let eid = exp["id"].as_str().unwrap().to_string();
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "episodic", "query": "expired note", "k": 5}),
+    )
+    .await;
+    assert!(!found["hits"].as_array().unwrap().iter().any(|h| h["id"] == eid), "expired must hide: {found}");
+
+    // A superseding memory marks the predecessor (no deletion).
+    let (s, sup) = call(
+        &app,
+        "POST",
+        "/v1/memory/write",
+        json!({"project_id": pid, "kind": "semantic", "text": "module uses v2", "superseded_by": mid}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sup}");
+    let (_, found) = call(
+        &app,
+        "POST",
+        "/v1/memory/search",
+        json!({"project_id": pid, "kind": "semantic", "query": "module uses", "k": 5}),
+    )
+    .await;
+    assert!(!found["hits"].as_array().unwrap().iter().any(|h| h["id"] == mid), "superseded must hide: {found}");
+}

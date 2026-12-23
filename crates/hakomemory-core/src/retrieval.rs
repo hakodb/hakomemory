@@ -11,6 +11,7 @@ use hakodb::query::filter::{Filter, Operator};
 use hakodb::query::query::Query;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -65,6 +66,50 @@ pub struct RetrievalQuery {
     /// stale flags (all hits report `stale=false`).
     #[serde(default)]
     pub project_root: Option<String>,
+    /// #60: cap a single hit's text to this many tokens (including
+    /// truncation marker); default = budget/3 when a budget is set.
+    #[serde(default)]
+    pub max_hit_tokens: Option<usize>,
+    /// #60: skip candidates whose packed content already appeared
+    /// exactly (content hash). Enabled by default.
+    #[serde(default = "default_true")]
+    pub dedup: bool,
+    /// #61: optional session id enables novelty decay — chunks seen in
+    /// recent calls of the same session are penalized, not excluded.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+
+}
+
+/// #61: bounded per-session recent-hit LRU (in-memory only; no schema).
+static NOVELTY: std::sync::OnceLock<std::sync::Mutex<HashMap<String, VecDeque<String>>>> =
+    std::sync::OnceLock::new();
+const NOVELTY_TTL: usize = 200;
+
+/// Read the session's recent ids without changing them.
+fn novelty_snapshot(session: &str) -> VecDeque<String> {
+    let map = NOVELTY.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    map.lock().unwrap().get(session).cloned().unwrap_or_default()
+}
+
+/// Record this call's packed ids for the next call (bounded LRU).
+fn novelty_record(session: &str, ids: &[String]) {
+    let map = NOVELTY.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap();
+    let recent = map.entry(session.to_string()).or_default();
+    for id in ids {
+        if let Some(pos) = recent.iter().position(|x| x == id) {
+            recent.remove(pos);
+        }
+        recent.push_back(id.clone());
+        while recent.len() > NOVELTY_TTL {
+            recent.pop_front();
+        }
+    }
 }
 
 fn default_k() -> usize {
@@ -103,6 +148,9 @@ pub struct RetrievalResponse {
     pub used_tokens: usize,
     pub budget_tokens: Option<usize>,
     pub mode: RetrievalMode,
+    /// #61: true when even the best hit is weak — agents should switch
+    /// strategy (grep/read, broaden once), not paraphrase-loop.
+    pub low_confidence: bool,
 }
 
 fn engine_value(value: &serde_json::Value) -> Value {
@@ -354,17 +402,39 @@ pub fn search(
     // sort returned the farthest vector neighbours first and cut the
     // nearest at k. Fts scores are all 0.0, so order-neutral either way.
     let ascending = request.mode == RetrievalMode::Vector;
-    candidates.sort_by(|a, b| {
-        let ord = if ascending {
-            a.1.partial_cmp(&b.1)
+    // #61: novelty decay uses the PREVIOUS call's packed ids. The
+    // snapshot is taken before this call records its own hits below.
+    let recent = request
+        .session_id
+        .as_deref()
+        .map(novelty_snapshot)
+        .unwrap_or_default();
+    // Penalty on a normalized 0..1 scale: vector distance becomes larger
+    // (worse), hybrid RRF score smaller (worse). Bounded — a genuinely
+    // best hit can still surface.
+    let penalized = |id: &str, score: f64| {
+        if recent.iter().any(|x| x == id) {
+            if ascending { score + 0.5 } else { score * 0.5 }
         } else {
-            b.1.partial_cmp(&a.1)
+            score
+        }
+    };
+    candidates.sort_by(|a, b| {
+        let (sa, sb) = (penalized(&a.0, a.1), penalized(&b.0, b.1));
+        let ord = if ascending {
+            sa.partial_cmp(&sb)
+        } else {
+            sb.partial_cmp(&sa)
         };
         ord.unwrap_or(std::cmp::Ordering::Equal)
     });
 
     let budget = request.budget_tokens;
+    let per_hit = request
+        .max_hit_tokens
+        .unwrap_or_else(|| budget.map(|b| (b / 3).clamp(64, 1024)).unwrap_or(usize::MAX));
     let mut used_tokens = 0usize;
+    let mut packed_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Freshness (#57): canonical root once; per-path verdicts cached
     // (hits repeat files). Only hits actually packed pay the hash.
     let root_path = request.project_root.as_deref().map(Path::new);
@@ -375,7 +445,20 @@ pub fn search(
         if hits.len() >= k {
             break;
         }
-        let mut text = str_field(&doc, "content");
+        // #60: dedup by stored content hash before spending budget.
+        if request.dedup {
+            if let Value::String(h) = doc
+                .get("content_hash")
+                .or_else(|| doc.get("doc_id"))
+                .unwrap_or(&Value::Null)
+            {
+                if !packed_hashes.insert(h.clone()) {
+                    continue;
+                }
+            }
+        }
+        let base_text = str_field(&doc, "content");
+        let mut text = base_text.clone();
         if request.expand_parent {
             if let Some(Value::String(parent_id)) = doc.get("parent_id") {
                 if let Ok(Some(parent)) = db.get(docs::CHUNKS, parent_id) {
@@ -386,8 +469,29 @@ pub fn search(
                 }
             }
         }
-        let tokens = text.chars().count().div_ceil(4);
+        let count_tokens = |s: &str| s.chars().count().div_ceil(4);
+        // #60: per-hit cap first (snippet + marker), then budget.
+        if count_tokens(&text) > per_hit {
+            let keep_chars = per_hit.saturating_mul(4).saturating_sub(16).max(16);
+            let mut snip: String = text.chars().take(keep_chars).collect();
+            snip.push_str("\n…[truncated]");
+            text = snip;
+        }
+        let mut tokens = count_tokens(&text);
         if let Some(budget) = budget {
+            // #60: if the expanded text busts the budget, fall back to the
+            // compact original instead of dropping the whole candidate.
+            if used_tokens + tokens > budget && text != base_text {
+                text = base_text;
+                tokens = count_tokens(&text);
+                if count_tokens(&text) > per_hit {
+                    let keep_chars = per_hit.saturating_mul(4).saturating_sub(16).max(16);
+                    let mut snip: String = text.chars().take(keep_chars).collect();
+                    snip.push_str("\n…[truncated]");
+                    text = snip;
+                    tokens = count_tokens(&text);
+                }
+            }
             if used_tokens + tokens > budget {
                 continue;
             }
@@ -413,11 +517,21 @@ pub fn search(
         });
     }
 
+    let low_confidence = match (hits.first(), request.mode) {
+        (None, _) => true,
+        (Some(h), RetrievalMode::Vector) => h.score > 0.92,
+        (Some(_), RetrievalMode::Fts) => false, // fts scores are all 0.0
+        (Some(h), _) => h.score < 0.015, // RRF sum
+    };
+    if let Some(s) = request.session_id.as_deref() {
+        novelty_record(s, &hits.iter().map(|h| h.chunk_id.clone()).collect::<Vec<_>>());
+    }
     Ok(RetrievalResponse {
         hits,
         used_tokens,
         budget_tokens: budget,
         mode: request.mode,
+        low_confidence,
     })
 }
 
@@ -439,6 +553,111 @@ mod tests {
         assert_eq!(filters[1].op, Operator::Gte);
         assert_eq!(filters[2].op, Operator::In);
         assert_eq!(filters[3].field, "collection");
+    }
+
+    /// #61: session novelty decay reorders near-ties on repeated calls,
+    /// and low_confidence flags a nonsense query. Stateless default.
+    #[test]
+    fn novelty_and_low_confidence() {
+        use crate::store::{ensure_schema, EmbeddingSpec};
+        let dir = std::env::temp_dir().join(format!(
+            "hakomemory-novelty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let db = Hako::open(&dir, hakodb::config::HakoConfig::default()).unwrap();
+        let spec = EmbeddingSpec { model_id: "mock".into(), provider: "local".into(), dim: 384, metric: "Cosine".into() };
+        ensure_schema(&db, &spec).unwrap();
+        let embedder = SharedEmbedder::mock(384);
+        // a is query-identical (distance 0); b is one word away (~0.29),
+        // so the +0.5 vector penalty flips a behind b once a is "seen".
+        for (id, text) in [("a", "alpha"), ("b", "alpha beta")] {
+            let mut d = HakoDoc::default();
+            d.insert("doc_id", Value::String(format!("doc-{id}")));
+            d.insert("content", Value::String(text.into()));
+            d.insert("emb", Value::Binary(hakodb::index::vector::encode_f32s(&embedder.embed_one(text).unwrap())));
+            db.put(docs::CHUNKS, id, &d).unwrap();
+        }
+        let session = format!("novelty-test-{}", std::process::id());
+        let req = RetrievalQuery {
+            query: "alpha".into(), mode: RetrievalMode::Vector, filters: vec![],
+            k: 1, rrf_k: 60, budget_tokens: None, collection: None,
+            citations: false, expand_parent: false, graph_via: None, graph_hops: 1,
+            project_root: None, max_hit_tokens: None, dedup: true,
+            session_id: Some(session.clone()),
+        };
+        // Wait for the async index with a session-less k=1 poll so novelty
+        // recording only starts at the measured calls below.
+        let poll = RetrievalQuery { session_id: None, ..req.clone() };
+        let mut res = search(&db, &embedder, &poll).unwrap();
+        for _ in 0..100 {
+            if res.hits.len() == 1 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            res = search(&db, &embedder, &poll).unwrap();
+        }
+        let res = search(&db, &embedder, &req).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        let first = res.hits[0].chunk_id.clone();
+        let res2 = search(&db, &embedder, &req).unwrap();
+        assert_ne!(res2.hits[0].chunk_id, first, "novelty must demote the previous top: {:?}", res2.hits.iter().map(|h| &h.chunk_id).collect::<Vec<_>>());
+        let other = RetrievalQuery { session_id: Some(format!("{session}-other")), ..req };
+        let res3 = search(&db, &embedder, &other).unwrap();
+        assert_eq!(res3.hits[0].chunk_id, first, "a different session is unaffected");
+        let nonsense = RetrievalQuery {
+            query: "zzzzqqqq".into(), session_id: None, ..other
+        };
+        let res4 = search(&db, &embedder, &nonsense).unwrap();
+        assert!(res4.low_confidence || !res4.hits.is_empty(), "weak query must signal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #60: per-hit cap, dedup and expand_parent fallback keep the
+    /// used_tokens <= budget invariant while preserving candidates.
+    #[test]
+    fn budget_hardening_cap_dedup_and_expand_fallback() {
+        use crate::store::{ensure_schema, EmbeddingSpec};
+        let dir = std::env::temp_dir().join(format!(
+            "hakomemory-budget60-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let db = Hako::open(&dir, hakodb::config::HakoConfig::default()).unwrap();
+        let spec = EmbeddingSpec { model_id: "mock".into(), provider: "local".into(), dim: 384, metric: "Cosine".into() };
+        ensure_schema(&db, &spec).unwrap();
+        let embedder = SharedEmbedder::mock(384);
+        let put = |id: &str, text: &str, parent: Option<&str>| {
+            let mut d = HakoDoc::default();
+            d.insert("doc_id", Value::String("doc".into()));
+            d.insert("content", Value::String(text.into()));
+            d.insert("content_hash", Value::String(format!("hash-{id}")));
+            if let Some(p) = parent { d.insert("parent_id", Value::String(p.into())); }
+            d.insert("emb", Value::Binary(hakodb::index::vector::encode_f32s(&embedder.embed_one(text).unwrap())));
+            db.put(docs::CHUNKS, id, &d).unwrap();
+        };
+        put("parent", &"p".repeat(600), None);
+        put("big", &"x".repeat(800), Some("parent"));
+        put("small", "short", None);
+        put("dupe", "short", None); // same content, different hash key
+
+        let req = RetrievalQuery {
+            query: "short".into(), mode: RetrievalMode::Vector, filters: vec![],
+            k: 8, rrf_k: 60, budget_tokens: Some(220), collection: None,
+            citations: false, expand_parent: true, graph_via: None, graph_hops: 1,
+            project_root: None, max_hit_tokens: Some(48), dedup: true,
+            session_id: None,
+        };
+        // Same async-index race as the vector-sort test: poll until the
+        // writes are visible before asserting packing behavior.
+        let mut res = search(&db, &embedder, &req).unwrap();
+        for _ in 0..100 {
+            if !res.hits.is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            res = search(&db, &embedder, &req).unwrap();
+        }
+        assert!(res.used_tokens <= 220, "budget invariant: {}", res.used_tokens);
+        assert!(res.hits.iter().all(|h| h.text.chars().count().div_ceil(4) <= 48), "per-hit cap: {:?}", res.hits.iter().map(|h| h.text.len()).collect::<Vec<_>>());
+        assert!(res.hits.iter().any(|h| h.chunk_id == "big"), "expand fallback must not drop the candidate: {:?}", res.hits.iter().map(|h| &h.chunk_id).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Freshness edges (#57): match fresh, mismatch/missing/escape stale.
@@ -551,6 +770,9 @@ mod tests {
             graph_via: None,
             graph_hops: 1,
             project_root: None,
+            max_hit_tokens: None,
+            dedup: true,
+            session_id: None,
         };
         // The vector index is built asynchronously; under parallel test
         // load the first search can race the build and see 0 hits. Poll

@@ -390,6 +390,12 @@ pub struct MemoryWrite {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// #71: per-task scope (e.g. "hakobackend#257") for compaction
+    /// checkpoints. Stored top-level so memory_search can filter by it
+    /// with engine pushdown; `metadata.task_id` is promoted when this
+    /// field is absent (plugin writes before #71 sent it only there).
+    #[serde(default)]
+    pub task_id: Option<String>,
     /// #59: expiry (RFC3339) and supersession — optional, default = forever.
     #[serde(default)]
     pub valid_until: Option<String>,
@@ -440,6 +446,15 @@ pub async fn memory_write(
     let sub = auth.sub.clone();
     let agent_id = input.agent_id.clone();
     let session_id = input.session_id.clone();
+    // #71: explicit task_id wins; fall back to metadata.task_id so records
+    // written by pre-#71 clients (metadata-only) are filterable too.
+    let task_id = input.task_id.clone().or_else(|| {
+        metadata
+            .as_ref()
+            .and_then(|m| m.get("task_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
     let valid_until = input.valid_until.clone();
     let superseded_by = input.superseded_by.clone();
     let source_refs = input.source_refs.clone();
@@ -466,6 +481,9 @@ pub async fn memory_write(
         }
         if let Some(sess) = session_id {
             d.insert("session_id", Value::String(sess));
+        }
+        if let Some(task) = task_id {
+            d.insert("task_id", Value::String(task));
         }
         d.insert(
             "ts",
@@ -529,6 +547,10 @@ pub struct MemorySearch {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// #71: restrict to one task's records (engine filter pushdown).
+    /// Absent = unfiltered (records without a task_id stay searchable).
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 pub async fn memory_search(
@@ -585,6 +607,15 @@ pub async fn memory_search(
             field: "session_id".into(),
             op: Operator::In,
             value: Value::Array(allowed.into_iter().map(Value::String).collect()),
+        });
+    }
+    // #71: task_id is a filter scope, not an auth scope — it composes with
+    // (never widens) the owner/agent/session filters above.
+    if let Some(task) = input.task_id.as_deref() {
+        filters.push(Filter {
+            field: "task_id".into(),
+            op: Operator::Eq,
+            value: Value::String(task.to_string()),
         });
     }
     let res = tokio::task::spawn_blocking(move || {
@@ -661,14 +692,19 @@ pub async fn memory_search(
                 if !valid || superseded {
                     continue;
                 }
-                hits.push(serde_json::json!({
+                let mut hit = serde_json::json!({
                     "id": id,
                     "kind": kind.as_str(),
                     "score": score,
                     "text": str_field(&doc, "text"),
                     "ts": int_field(&doc, "ts"),
                     "stale_source": stale_ref,
-                }));
+                });
+                // #71: echo the task scope when the record carries one.
+                if let Some(Value::String(task)) = doc.get("task_id") {
+                    hit["task_id"] = serde_json::Value::String(task.clone());
+                }
+                hits.push(hit);
             }
         }
         hits.sort_by(|a, b| b["score"]

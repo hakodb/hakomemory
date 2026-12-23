@@ -181,6 +181,10 @@ fn tool_search(args: &Value) -> Result<Value, String> {
     if let Some(k) = args["kind"].as_str() {
         body["kind"] = json!(k);
     }
+    // #71: per-task filter passthrough (server pushdown).
+    if let Some(t) = args["task"].as_str() {
+        body["task_id"] = json!(t);
+    }
     let r = http_post_json("/v1/memory/search", &body)?;
     let hits = r["hits"].as_array().cloned().unwrap_or_default();
     if hits.is_empty() {
@@ -215,6 +219,10 @@ fn tool_save(args: &Value) -> Result<Value, String> {
     body["kind"] = json!(args["kind"].as_str().unwrap_or("semantic"));
     if let Some(m) = args.get("metadata") {
         body["metadata"] = m.clone();
+    }
+    // #71: per-task scope passthrough.
+    if let Some(t) = args["task"].as_str() {
+        body["task_id"] = json!(t);
     }
     let r = http_post_json("/v1/memory/write", &body)?;
     Ok(json!({ "content": [{ "type": "text", "text": format!("tersimpan: {}", r) }] }))
@@ -348,10 +356,10 @@ fn tools() -> Value {
             "query": { "type": "string" }, "k": { "type": "integer", "description": "default 5" }
         }), &["query"]),
         obj("memory.search", "Cari memory jangka panjang (episodic/semantic/procedural).", json!({
-            "query": { "type": "string" }, "kind": { "type": "string", "enum": ["episodic","semantic","procedural"] }, "k": { "type": "integer" }
+            "query": { "type": "string" }, "kind": { "type": "string", "enum": ["episodic","semantic","procedural"] }, "k": { "type": "integer" }, "task": { "type": "string", "description": "id task/issue — filter top-level task_id (#71)" }
         }), &["query"]),
         obj("memory.save", "Simpan memory jangka panjang.", json!({
-            "text": { "type": "string" }, "kind": { "type": "string", "enum": ["episodic","semantic","procedural"], "description": "default semantic" }, "metadata": { "type": "object" }
+            "text": { "type": "string" }, "kind": { "type": "string", "enum": ["episodic","semantic","procedural"], "description": "default semantic" }, "metadata": { "type": "object" }, "task": { "type": "string", "description": "id task/issue — disimpan sebagai task_id top-level (#71)" }
         }), &["text"]),
         obj("memory.forget", "Hapus memory by id dari koleksi tertentu.", json!({
             "id": { "type": "string" },

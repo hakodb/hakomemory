@@ -369,7 +369,7 @@ export default {
             },
             task: {
               type: "string",
-              description: "id task/issue (mis. hakobackend#257) — disimpan sebagai metadata.task_id",
+              description: "id task/issue (mis. hakobackend#257) — disimpan sebagai task_id top-level (filterable di server, #71)",
             },
           },
           required: ["text"],
@@ -382,6 +382,7 @@ export default {
             kind ?? "semantic",
             text,
             task ? { task_id: task } : undefined,
+            task ? { task_id: task } : {},
           )
           return { content: res ? `tersimpan: ${JSON.stringify(res)}` : "gagal simpan" }
         },
@@ -409,7 +410,10 @@ export default {
             "episodic",
             text,
             { source: "checkpoint", ts: Date.now(), ...(input.task ? { task_id: input.task } : {}) },
-            prev?.id ? { superseded_by: prev.id } : {},
+            {
+              ...(prev?.id ? { superseded_by: prev.id } : {}),
+              ...(input.task ? { task_id: input.task } : {}),
+            },
           )
           if (res?.id) lastCheckpoint.set(taskKey, { id: res.id, text: text.slice(0, 2000) })
           return { content: res ? `tersimpan: ${JSON.stringify(res)}` : "gagal simpan" }
@@ -441,6 +445,8 @@ export default {
               k: 3,
               agent_id: agentID,
               session_id: sessionID,
+              // #71: server-side task filter (pushdown) when a task is given.
+              ...(taskKey ? { task_id: taskKey } : {}),
             },
             FETCH_TIMEOUT_MS,
             token,

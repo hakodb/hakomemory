@@ -172,14 +172,35 @@ async fn index_symbols_graph_retrieve_and_remove() {
     let sid = syms["hits"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(syms["hits"][0]["path"], "lib.rs");
 
-    let (status, graph) = call(
-        &app,
-        "POST",
-        "/v1/graph/context",
-        json!({ "project_id": pid, "seed": format!("symbols/{sid}"), "hops": 1 }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{graph}");
+    // #75: the engine index worker settles asynchronously after the scan's
+    // synchronous puts — poll (bounded) until the edge-doc node is visible
+    // instead of asserting on the first response.
+    let mut graph = serde_json::Value::Null;
+    for _ in 0..50 {
+        let (status, g) = call(
+            &app,
+            "POST",
+            "/v1/graph/context",
+            json!({ "project_id": pid, "seed": format!("symbols/{sid}"), "hops": 1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{g}");
+        let settled = g["nodes"]
+            .as_array()
+            .map(|ns| {
+                ns.iter().any(|n| {
+                    n["collection"] == "edges"
+                        && n["doc"].get("callee").is_some()
+                        && n["doc"].get("to_path").is_some()
+                })
+            })
+            .unwrap_or(false);
+        graph = g;
+        if settled {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let nodes = graph["nodes"].as_array().unwrap();
     assert!(!nodes.is_empty());
     assert!(graph["edges"].as_array().is_some_and(|e| !e.is_empty()));
@@ -355,6 +376,7 @@ async fn memory_validity_expiry_supersede_and_source_hash() {
             "project_id": pid,
             "kind": "semantic",
             "text": "module uses v1",
+            "wait_for_index": true,
             "source_refs": [{"path": "src.rs", "hash": src_hash}]
         }),
     )
@@ -407,7 +429,7 @@ async fn memory_validity_expiry_supersede_and_source_hash() {
         &app,
         "POST",
         "/v1/memory/write",
-        json!({"project_id": pid, "kind": "semantic", "text": "module uses v2", "superseded_by": mid}),
+        json!({"project_id": pid, "kind": "semantic", "text": "module uses v2", "superseded_by": mid, "wait_for_index": true}),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{sup}");

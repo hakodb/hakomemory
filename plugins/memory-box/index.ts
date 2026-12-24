@@ -21,6 +21,7 @@
 
 const SERVER_DEFAULT = "http://127.0.0.1:7412"
 const INJECT_CHAR_BUDGET = 4000
+const TOOL_RESULT_CHAR_CAP = 8000
 const FETCH_TIMEOUT_MS = 5000
 
 async function post(url, body, timeoutMs = FETCH_TIMEOUT_MS, token = "") {
@@ -122,6 +123,21 @@ export default {
     // tracks id+text per task key ("" = session default) for supersede.
     const pendingResume = new Map()
     const lastCheckpoint = new Map()
+
+    // Dedupe injeksi context: query hook berasal dari teks user terakhir,
+    // yang sama untuk semua dispatch dalam satu tool-loop (agent bisa
+    // belasan dispatch per prompt). Tanpa dedupe ini blok yang identik
+    // di-push ulang di setiap dispatch — boros token input, dan menumpuk
+    // permanen bila runtime menyimpan system part ke riwayat sesi.
+    let lastInjectedKey = ""
+    const injectionKey = (query, hits, lessons) => {
+      const raw = query + "\n" +
+        hits.map((h) => `${h.id ?? ""}:${h.path ?? ""}:${h.start_line ?? ""}`).join(",") + "\n" +
+        lessons.join("\n")
+      let h = 5381
+      for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0
+      return String(h) + ":" + raw.length
+    }
 
     /** Baris-baris bermakna dari tail transkrip untuk ekstraksi deterministik. */
     const deterministicLines = (tail, max = 6) =>
@@ -358,13 +374,17 @@ export default {
           )
         }
         if (!lines.length) return
+        const block =
+          `<memory-box project="${projectID}">\n` +
+          "Konteks codebase yang relevan (hasil retrieval; verifikasi sebelum pakai):\n\n" +
+          lines.join("\n\n") +
+          "\n</memory-box>"
+        const key = injectionKey(query, hits, lessons)
+        if (key === lastInjectedKey) return
+        lastInjectedKey = key
         event.system.push({
           type: "text",
-          text:
-            `<memory-box project="${projectID}">\n` +
-            "Konteks codebase yang relevan (hasil retrieval; verifikasi sebelum pakai):\n\n" +
-            lines.join("\n\n") +
-            "\n</memory-box>",
+          text: block,
         })
       })
     }
@@ -422,7 +442,13 @@ export default {
           const body = hits
             .map((h) => `## ${h.path}:${h.start_line ?? 0}\n${h.content}`)
             .join("\n\n")
-          return { content: body }
+          // Hasil tool masuk transcript permanen — batasi total karakter
+          // agar satu panggilan tidak mendump belasan chunk ke konteks.
+          const capped = body.length > TOOL_RESULT_CHAR_CAP
+            ? body.slice(0, TOOL_RESULT_CHAR_CAP) +
+              "\n[dipotong: hasil melebihi " + TOOL_RESULT_CHAR_CAP + " karakter; perhalus query atau kurangi k]"
+            : body
+          return { content: capped }
         },
       })
 

@@ -123,6 +123,43 @@ export default {
     const pendingResume = new Map()
     const lastCheckpoint = new Map()
 
+    /** Baris-baris bermakna dari tail transkrip untuk ekstraksi deterministik. */
+    const deterministicLines = (tail, max = 6) =>
+      tail
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 20 && !l.startsWith("#"))
+        .slice(0, max)
+
+    /**
+     * Checkpoint terstruktur deterministik — fallback bila distilasi LLM
+     * tidak tersedia/gagal, agar resume pasca-compaction tidak hilang
+     * diam-diam. Isi diekstrak dari tail; selalu ditandai sebagai hasil
+     * ekstraksi otomatis untuk diverifikasi agent sebelum dipakai.
+     */
+    const fallbackCheckpointText = (tail) => {
+      const lines = deterministicLines(tail, 6)
+      if (!lines.length) return ""
+      const files = [...new Set(tail.match(/[\w./-]+\.(?:rs|ts|tsx|js|mjs|py|toml|md)\b/g) || [])].slice(0, 8)
+      return [
+        "GOAL: (checkpoint otomatis dari tail transkrip — distilasi LLM tidak tersedia; verifikasi sebelum memakai)",
+        "DECISIONS:",
+        ...lines.map((l) => "- " + l.slice(0, 240)),
+        "FILES: " + (files.length ? files.join(", ") : "-"),
+        "VERIFIED: -",
+        "DEAD_ENDS: -",
+        "NEXT: lanjutkan dari konteks terakhir; verifikasi checkpoint ini sebelum memakai",
+        "OPEN: -",
+      ].join("\n").slice(0, 2000)
+    }
+
+    /** Pelajaran prosedural deterministik — fallback distill tanpa LLM. */
+    const fallbackLessonsText = (tail) => {
+      const lines = deterministicLines(tail, 6)
+      if (!lines.length) return ""
+      return lines.map((l) => "- " + l.slice(0, 240)).join("\n").slice(0, 2000)
+    }
+
     /** Distilasi transkrip → pelajaran prosedural (self-learning skill). */
     const distill = async (tail) => {
       // model distill bisa diarahkan via env (format providerID/modelID)
@@ -135,26 +172,31 @@ export default {
             return { providerID: raw.slice(0, i), id: raw.slice(i + 1) }
           })()
         : undefined
+      const saveFallback = async () => {
+        const text = fallbackLessonsText(tail)
+        if (!text) return { saved: false, text }
+        const res = await remember("procedural", text, { source: "compaction-distill-fallback", ts: Date.now() })
+        if (!res?.id) console.warn("[memory-box] distill: fallback tidak tersimpan (server tidak merespons)")
+        return { saved: !!res?.id, text }
+      }
       try {
         // MODE MOCK: uji seluruh rantai (compaction → tulis → injeksi)
         // tanpa LLM — berguna saat kuota generate habis. Output tetap
         // berbentuk bullet agar jalur penyimpanan identik dengan mode LLM.
         if (String(globalThis.process?.env?.MEMORYBOX_DISTILL_MODE ?? "") === "mock") {
-          const lines = tail
-            .split("\n")
-            .map((l) => l.trim())
-            .filter((l) => l.length > 20 && !l.startsWith("#"))
-            .slice(0, 6)
-            .map((l) => "- " + l.slice(0, 240))
-          const text = lines.join("\n").slice(0, 2000)
+          const text = fallbackLessonsText(tail)
           if (!text) return { saved: false, text }
-          await remember("procedural", text, { source: "compaction-distill-mock", ts: Date.now() })
-          return { saved: true, text }
+          const res = await remember("procedural", text, { source: "compaction-distill-mock", ts: Date.now() })
+          if (!res?.id) console.warn("[memory-box] distill (mock): tidak tersimpan (server tidak merespons)")
+          return { saved: !!res?.id, text }
         }
         // runtime 2.0.24: ctx.experimental hanya punya terminal;
         // generate.text tersedia sebagai ctx.generate.text (alias top-level).
         const gen = ctx.experimental?.generate?.text ?? ctx.generate?.text
-        if (!gen) return { saved: false, error: "generate.text tidak tersedia di runtime" }
+        if (!gen) {
+          console.warn("[memory-box] distill: generate.text tidak tersedia di runtime; memakai fallback deterministik")
+          return await saveFallback()
+        }
         const g = await gen({
           ...(modelOpt ? { model: modelOpt } : {}),
           prompt:
@@ -168,13 +210,15 @@ export default {
         if (!text || text === "NONE" || text.toUpperCase().includes("NONE")) {
           return { saved: false, text }
         }
-        await remember("procedural", text.slice(0, 2000), {
+        const res = await remember("procedural", text.slice(0, 2000), {
           source: "compaction-distill",
           ts: Date.now(),
         })
-        return { saved: true, text }
+        if (!res?.id) console.warn("[memory-box] distill: tidak tersimpan (server tidak merespons)")
+        return { saved: !!res?.id, text }
       } catch (e) {
-        return { saved: false, error: String(e) + " model=" + JSON.stringify(modelOpt) }
+        console.warn(`[memory-box] distill: generate gagal (${e}); memakai fallback deterministik`)
+        return await saveFallback()
       }
     }
 
@@ -194,46 +238,68 @@ export default {
         : undefined
       try {
         let text
+        let source = "compaction-checkpoint"
         if (String(globalThis.process?.env?.MEMORYBOX_DISTILL_MODE ?? "") === "mock") {
-          const lines = tail
-            .split("\n")
-            .map((l) => l.trim())
-            .filter((l) => l.length > 20 && !l.startsWith("#"))
-            .slice(0, 4)
-            .map((l) => "- " + l.slice(0, 240))
-          if (!lines.length) return { saved: false }
-          text = ["GOAL: (mock compaction checkpoint)", "DECISIONS:", ...lines, "NEXT: lanjutkan dari konteks terakhir"].join("\n").slice(0, 2000)
+          text = fallbackCheckpointText(tail)
+          if (!text) {
+            console.warn("[memory-box] compaction checkpoint (mock): tail tidak memuat baris yang bisa diekstrak")
+            return { saved: false }
+          }
         } else {
           const gen = ctx.experimental?.generate?.text ?? ctx.generate?.text
-          if (!gen) return { saved: false }
-          const g = await gen({
-            ...(modelOpt ? { model: modelOpt } : {}),
-            prompt:
-              "Kamu membuat CHECKPOINT state task dari transkrip sesi coding yang baru saja dikompaksi, agar sesi berikutnya bisa lanjut tanpa mengulang eksplorasi.\n" +
-              "Tulis HANYA dalam format berikut (baris kosong boleh dilewati):\n" +
-              "GOAL: <satu baris tujuan task>\n" +
-              "DECISIONS: <keputusan penting, maks 4 bullet>\n" +
-              "FILES: <file yang disentuh/dibaca penting, path:line bila tahu>\n" +
-              "VERIFIED: <perintah/test yang sudah lolos>\n" +
-              "DEAD_ENDS: <yang sudah dicoba dan gagal — jangan ulangi>\n" +
-              "NEXT: <langkah berikutnya yang konkret, satu saja>\n" +
-              "OPEN: <pertanyaan terbuka>\n" +
-              "Maksimal ~1500 karakter, tanpa basa-basi.\n\nTranskrip:\n" + tail.slice(0, 12000),
-          })
-          text = (g?.text ?? "").trim().slice(0, 2000)
-          if (!text) return { saved: false }
+          if (!gen) {
+            console.warn("[memory-box] compaction checkpoint: generate.text tidak tersedia di runtime; memakai fallback deterministik")
+            text = fallbackCheckpointText(tail)
+            source = "compaction-checkpoint-fallback"
+          } else {
+            try {
+              const g = await gen({
+                ...(modelOpt ? { model: modelOpt } : {}),
+                prompt:
+                  "Kamu membuat CHECKPOINT state task dari transkrip sesi coding yang baru saja dikompaksi, agar sesi berikutnya bisa lanjut tanpa mengulang eksplorasi.\n" +
+                  "Tulis HANYA dalam format berikut (baris kosong boleh dilewati):\n" +
+                  "GOAL: <satu baris tujuan task>\n" +
+                  "DECISIONS: <keputusan penting, maks 4 bullet>\n" +
+                  "FILES: <file yang disentuh/dibaca penting, path:line bila tahu>\n" +
+                  "VERIFIED: <perintah/test yang sudah lolos>\n" +
+                  "DEAD_ENDS: <yang sudah dicoba dan gagal — jangan ulangi>\n" +
+                  "NEXT: <langkah berikutnya yang konkret, satu saja>\n" +
+                  "OPEN: <pertanyaan terbuka>\n" +
+                  "Maksimal ~1500 karakter, tanpa basa-basi.\n\nTranskrip:\n" + tail.slice(0, 12000),
+              })
+              text = (g?.text ?? "").trim().slice(0, 2000)
+              if (!text) {
+                console.warn("[memory-box] compaction checkpoint: hasil generate kosong; memakai fallback deterministik")
+                text = fallbackCheckpointText(tail)
+                source = "compaction-checkpoint-fallback"
+              }
+            } catch (e) {
+              console.warn(`[memory-box] compaction checkpoint: generate gagal (${e}); memakai fallback deterministik`)
+              text = fallbackCheckpointText(tail)
+              source = "compaction-checkpoint-fallback"
+            }
+          }
+          if (!text) {
+            console.warn("[memory-box] compaction checkpoint: tail tidak memuat baris yang bisa diekstrak; tidak ada yang disimpan")
+            return { saved: false }
+          }
         }
         const prev = lastCheckpoint.get("")
         const res = await remember(
           "episodic",
           text,
-          { source: "compaction-checkpoint", ts: Date.now() },
+          { source, ts: Date.now() },
           prev?.id ? { superseded_by: prev.id } : {},
         )
-        if (res?.id) lastCheckpoint.set("", { id: res.id, text })
+        if (!res?.id) {
+          console.warn("[memory-box] compaction checkpoint: server tidak merespons; checkpoint tidak tersimpan")
+          return { saved: false }
+        }
+        lastCheckpoint.set("", { id: res.id, text })
         pendingResume.set(sessionID, text)
         return { saved: true, text }
-      } catch {
+      } catch (e) {
+        console.warn(`[memory-box] compaction checkpoint: gagal (${e})`)
         return { saved: false }
       }
     }
@@ -316,9 +382,13 @@ export default {
         if (tail.length > 32) {
           void checkpointDistill(tail)
           void distill(tail)
+        } else {
+          console.warn(`[memory-box] compaction: tail transkrip terlalu pendek (${tail.length} karakter); checkpoint/distill dilewati`)
         }
-      } catch {
-        // gagal-aman
+      } catch (e) {
+        // Gagal-aman untuk sesi, tetapi jangan senyap: kegagalan di sini
+        // berarti checkpoint/resume hilang tanpa jejak di log sesi.
+        console.warn(`[memory-box] compaction hook gagal (${e})`)
       }
     })
 

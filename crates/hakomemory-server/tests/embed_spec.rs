@@ -11,6 +11,33 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt;
 
+/// #75: reopening a data dir right after `drop(store)` can race the engine
+/// background threads still releasing `hako.lock` (the engine has no
+/// synchronous close barrier). Poll `get` for a bounded window, but ONLY
+/// while the error is the lock-contention one — spec errors return
+/// immediately, and a lock error that outlives the window fails with its
+/// own message instead of masquerading as a spec mismatch.
+fn get_past_lock_race(store: &ProjectStore, pid: &str, ok_msg: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match store.get(pid) {
+            Ok(_) => panic!("{ok_msg}"),
+            Err(e) => {
+                let msg = e.to_string();
+                let is_lock = msg.contains("already open by another") || msg.contains("hako.lock");
+                if !is_lock {
+                    return msg;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "lock hako.lock tidak lepas dalam 10s setelah drop(store) — race pelepasan lock, bukan mismatch spec: {msg}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 fn temp_root() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let p = std::env::temp_dir().join(format!(
@@ -59,10 +86,7 @@ fn spec_tersimpan_dan_mismatch_ditolak() {
     };
     // Konfigurasi 768d membuka data lama 384d â†’ harus error jelas
     let store2 = ProjectStore::new(dir, EmbeddingSpec::local(768));
-    let err = match store2.get(&pid) {
-        Ok(_) => panic!("mismatch dimensi harus ditolak"),
-        Err(e) => e.to_string(),
-    };
+    let err = get_past_lock_race(&store2, &pid, "mismatch dimensi harus ditolak");
     assert!(err.contains("384d") && err.contains("768d"), "error harus menyebut dimensi: {err}");
     assert!(err.contains("migrasi"), "error harus menyarankan migrasi: {err}");
 }
@@ -138,10 +162,7 @@ fn model_id_sama_dim_tetap_ditolak() {
     };
     let changed = EmbeddingSpec { model_id: "local-model-b".into(), ..base };
     let store = ProjectStore::with_limits_and_spec(dir, 2, std::time::Duration::ZERO, changed);
-    let err = match store.get(&pid) {
-        Ok(_) => panic!("model_id berubah dengan dim sama harus ditolak"),
-        Err(e) => e.to_string(),
-    };
+    let err = get_past_lock_race(&store, &pid, "model_id berubah dengan dim sama harus ditolak");
     assert!(err.contains("model") && err.contains("re-embed"), "error tidak jelas: {err}");
 }
 
@@ -164,9 +185,6 @@ fn provider_sama_dim_tetap_ditolak() {
     };
     let changed = EmbeddingSpec { provider: "http".into(), ..base };
     let store = ProjectStore::with_limits_and_spec(dir, 2, std::time::Duration::ZERO, changed);
-    let err = match store.get(&pid) {
-        Ok(_) => panic!("provider berubah dengan dim sama harus ditolak"),
-        Err(e) => e.to_string(),
-    };
+    let err = get_past_lock_race(&store, &pid, "provider berubah dengan dim sama harus ditolak");
     assert!(err.contains("provider") && err.contains("re-embed"), "error tidak jelas: {err}");
 }

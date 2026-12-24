@@ -505,10 +505,12 @@ pub async fn memory_write(
         if let Some(v) = valid_until {
             d.insert("valid_until", Value::String(v));
         }
+        // #74: `superseded_by` on the wire names the PREDECESSOR this record
+        // supersedes. Only the predecessor is stamped (with the successor's
+        // id); the new doc itself must never carry the field — the search
+        // drop rule hides any doc that does, which previously hid the
+        // successor along with the predecessor.
         if let Some(v) = superseded_by {
-            d.insert("superseded_by", Value::String(v.clone()));
-            // Mark the predecessor (if any) in its own collection, without
-            // deleting it; direct get by id still works.
             if let Some(old) = db.get(col, &v)? {
                 let mut old = old;
                 old.insert("superseded_by", Value::String(id.clone()));
@@ -661,7 +663,19 @@ pub async fn memory_search(
                     Some(Value::String(s)) => parse_rfc3339(s).is_none_or(|exp| exp > now_us),
                     _ => true,
                 };
-                let superseded = doc.get("superseded_by").is_some();
+                // #74: direction-aware drop. A doc is superseded only when
+                // its `superseded_by` target exists AND is newer — records
+                // written by the pre-fix write path carry the field pointing
+                // at an OLDER predecessor, so they reappear here with no
+                // migration; predecessors point at their newer successor
+                // and stay hidden.
+                let superseded = match doc.get("superseded_by") {
+                    Some(Value::String(target)) => match db.get(col.as_str(), target)? {
+                        Some(tdoc) => int_field(&tdoc, "ts") > int_field(&doc, "ts"),
+                        None => false,
+                    },
+                    _ => false,
+                };
                 let mut stale_ref = false;
                 if let Some(Value::String(raw)) = doc.get("source_refs") {
                     if let Ok(refs) = serde_json::from_str::<Vec<serde_json::Value>>(raw) {

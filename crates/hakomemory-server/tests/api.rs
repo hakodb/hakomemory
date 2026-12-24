@@ -411,6 +411,7 @@ async fn memory_validity_expiry_supersede_and_source_hash() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{sup}");
+    let sup_id = sup["id"].as_str().unwrap().to_string();
     let (_, found) = call(
         &app,
         "POST",
@@ -419,6 +420,10 @@ async fn memory_validity_expiry_supersede_and_source_hash() {
     )
     .await;
     assert!(!found["hits"].as_array().unwrap().iter().any(|h| h["id"] == mid), "superseded must hide: {found}");
+    // #74: the successor itself must stay VISIBLE — it previously carried
+    // its own `superseded_by` stamp and hid alongside the predecessor, and
+    // the assertion above passed vacuously while both were hidden.
+    assert!(found["hits"].as_array().unwrap().iter().any(|h| h["id"] == sup_id), "successor must stay visible: {found}");
 }
 
 /// #71: task_id is a first-class filter scope. Writes carry it top-level,
@@ -527,4 +532,68 @@ async fn memory_task_id_filter_and_metadata_promotion() {
     }
     let beta = hits.iter().find(|h| h["id"] == idb).unwrap();
     assert_eq!(beta["task_id"], "issue#2", "{found}");
+}
+
+/// #74 regression: a supersede chain (the plugin checkpoint pattern) must
+/// return exactly the head — the successor never hides itself.
+#[tokio::test]
+async fn memory_supersede_chain_returns_only_the_head() {
+    let (app, _dir) = test_app();
+    let root = temp_root();
+    let (_, opened) = call(
+        &app,
+        "POST",
+        "/v1/projects/open",
+        json!({ "path": root.to_string_lossy() }),
+    )
+    .await;
+    let pid = opened["project_id"].as_str().unwrap().to_string();
+
+    let write = |text: &'static str, supersedes: Option<String>| {
+        let pid = pid.clone();
+        let app = app.clone();
+        async move {
+            let mut body = json!({
+                "project_id": pid,
+                "kind": "episodic",
+                "text": text,
+                "task_id": "demo-task#1",
+                "wait_for_index": true,
+            });
+            if let Some(prev) = supersedes {
+                body["superseded_by"] = json!(prev);
+            }
+            call(&app, "POST", "/v1/memory/write", body).await
+        }
+    };
+    async fn search_head(app: &Router, pid: &str) -> Vec<String> {
+        let (_, found) = call(
+            app,
+            "POST",
+            "/v1/memory/search",
+            json!({"project_id": pid, "kind": "episodic", "query": "CHECKPOINT goal", "k": 10, "task_id": "demo-task#1"}),
+        )
+        .await;
+        found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    let (s, a) = write("CHECKPOINT one goal alpha", None).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    let ida = a["id"].as_str().unwrap().to_string();
+    assert_eq!(search_head(&app, &pid).await, vec![ida.clone()]);
+
+    let (s, b) = write("CHECKPOINT two goal alpha", Some(ida.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let idb = b["id"].as_str().unwrap().to_string();
+    assert_eq!(search_head(&app, &pid).await, vec![idb.clone()], "B must be the visible head, A hidden");
+
+    let (s, c) = write("CHECKPOINT three goal alpha", Some(idb.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let idc = c["id"].as_str().unwrap().to_string();
+    assert_eq!(search_head(&app, &pid).await, vec![idc.clone()], "C must be the visible head");
 }
